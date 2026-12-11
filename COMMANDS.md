@@ -17,7 +17,6 @@ python download_models.py
 
 On macOS/Linux activate with `source venv/bin/activate`. `download_models.py` puts the weights from the GitHub Release into `models/`:
 - `models/best.pt`: block detector, the default everywhere
-- `models/STABLE_block_yolov8n_best.pt`: older block detector, use with `--weights models/STABLE_block_yolov8n_best.pt`
 - `models/unet_efficientnet-b0_best.pth`: crack model
 - `models/height_detection.pt`: side-camera height detector
 - `models/d1_mobilenet_v3_large.pth`, `d2_efficientnet_b0.pth`, `d3_resnet18.pth`: the 3 evaluation designs
@@ -85,15 +84,7 @@ Store the rig scale (marker lying on the bed, camera in its final position). Wri
 python dimensions.py --img marker_on_bed.jpg --scale_ref 50 --save_calib --calib calib.json
 ```
 
-Laser height calibration: measure objects of known height (calipers), note each block's printed `shift`, and write a CSV with rows `shift_px,height_mm`. Then:
-
-```bash
-python dimensions.py --fit_laser laser_samples.csv --calib calib.json
-```
-
-Aim for max residual <= 0.3 mm. Redo calibration whenever the camera or laser moves.
-
-Side-camera height (replaces the laser). Mount the second camera level with the blocks, lens at about half the block
+Side-camera height. Mount the second camera level with the blocks, lens at about half the block
 height (above the tops it sees a strip of the top face), facing the long side of the row so all 3 blocks stand side
 by side, plain backdrop behind. Needs `models/height_detection.pt`.
 
@@ -123,19 +114,13 @@ Redo the fit whenever the side camera moves.
 
 ### Measuring
 
-Photo with the marker in frame, assumed block height (no laser yet):
+Top + side photo using `calib.json` (H from the side camera, also used to correct L/W):
 
 ```bash
-python dimensions.py --img photo.jpg --scale_ref 50 --height_mm 60
+python dimensions.py --img top.jpg --side_img side.jpg --calib calib.json
 ```
 
-Rig photo using `calib.json`, laser OFF + laser ON frames (measures height):
-
-```bash
-python dimensions.py --img off.jpg --laser_on on.jpg --calib calib.json
-```
-
-Live webcam: use `pipeline.py --cam` (below).
+Live webcams: use `pipeline_ui.py` (below).
 
 Pass/fail against the standard (fill in the real values, there are no defaults):
 
@@ -177,56 +162,43 @@ Run on a block crop (e.g. from `block_detect.py`):
 python infer.py --img captures/<stamp>_Left_crop.png --out results --threads 4
 ```
 
-Crack length in mm: use `pipeline.py` (below).
+Crack length in mm: use the pipeline (below).
 Options: `--tile 256`, `--overlap 64`, `--batch 8`, `--thresh 0.5`.
 
 Note: the model is DeepCrack-pretrained only. It is not reliable on pavers until fine-tuned.
 
-## End-to-end pipeline: `pipeline.py` (start here)
+## End-to-end pipeline: `pipeline_ui.py` / `pipeline.py` (start here)
 
 Detect + crop, dimensions, weight, crack mask, crack length and grade for all 3 blocks in one go.
 Grade: **Reject** when the L/W/H or weight tolerance check fails, otherwise the classifier's A/B/C: it grades 330 px grayscale patches of the block interior (what it was trained on) and the most common patch grade wins (`grade_patches` in `summary.json`).
 The classifier is D1 (MobileNetV3, the trade-off winner, `models/d1_mobilenet_v3_large.pth`); `--design d2|d3` swaps it, `--design none` skips grading.
 
-Two cameras, top + side (height from the side camera, after `--fit_side`). SPACE grabs both, q quits:
+Live, one window (both cameras on top, results table below). SPACE / Capture grabs top + side + load cells,
+R back to live, Q quits:
 
 ```bash
-python pipeline.py --cam 0 --side_cam 1 --calib calib.json
-```
-
-Offline with a side photo: `python pipeline.py --img top.png --side_img side.png --calib calib.json`.
-If the second camera does not open, plug it into a different USB port (two 2K cameras can overload one port).
-
-Live webcam with the laser instead. SPACE runs everything (laser off), then turn the laser on and press L to rerun with height, q quits:
-
-```bash
-python pipeline.py --cam 0 --calib calib.json
-```
-
-With the load cells: add `--scale COM5`. The preview shows the live weights (red = not stable yet; wait for green before SPACE).
-A "results" window shows L, W, H, weight, PASS/FAIL and the grade per block:
-
-```bash
-python pipeline.py --cam 0 --calib calib.json --scale COM5 --nominal 200,100,60 --tol 1.6,1.6,3.2 --nominal_g 2400 --tol_g 100
+python pipeline_ui.py --cam 0 --side_cam 1 --calib calib.json --scale COM5 --nominal 200,100,60 --tol 1.6,1.6,3.2 --nominal_g 2400 --tol_g 100
 ```
 
 (`--nominal_g`/`--tol_g` above are example numbers: use the values from the standard.)
+Leave out `--scale` to run without load cells. If the second camera does not open, plug it into a different USB port
+(two 2K cameras can overload one port). `--img top.png --side_img side.png` instead of `--cam`/`--side_cam` tries the
+window without the rig.
 
-At startup the pipeline prints a `setup:` block saying what it can measure. Below the table, red lines say why a value is missing:
+At startup it prints a `setup:` block saying what it can measure. Below the table, lines say why a value is missing:
 - H shows `-`: the side camera is not calibrated yet. Run `dimensions.py --known_mm` (see 1.2); H is then in mm.
-- H shows `55*`: no measured height, this is `--height_mm` (assumed, not checked against the tolerance).
-- Weight `-`: the load-cell read failed at SPACE (reason in red, e.g. one HX711 gave no reading). A failed read
-  falls back to the preview's reading when that is under 2 s old. Check the cells with `python loadcell.py --port COM5`.
+- Weight `-`: the load-cell read failed at capture (reason shown, e.g. one HX711 gave no reading). A failed read
+  falls back to the live reading when that is under 2 s old. Check the cells with `python loadcell.py --port COM5`.
 
-Offline on a saved frame (same code as live):
+Offline on saved photos, no window (same code as live, no load cells):
 
 ```bash
-python pipeline.py --img captures/<stamp>_raw.png
+python pipeline.py --img top.png --side_img side.png --calib calib.json
 ```
 
 Scale: `--scale_ref 50` (ArUco in frame) or `mm_per_px_bed` in `--calib`. With neither, dimensions are skipped and crack length is in px.
-Also takes `--conf` (default 0.3 here), `--edge_frac` (default 0.10), `--weights`, `--ckpt`, `--laser_on`, `--side_weights`, `--height_mm`, `--nominal`, `--tol`, `--nominal_g`, `--tol_g`, `--thresh`, `--threads`, `--backbone`, `--design`.
-Output: `pipeline_out/<timestamp>/` with `off.png`, `laser.png`, `side.png`, `side_overlay.png`, `overlay.png` (with weight), `table.png` (the results window), `<Label>_crop.png`, `<Label>_mask.png`, `summary.json` (values incl. `weight_g`, `grade`, `class_grade`, warnings, per-step timings, model names). Every capture also adds one row per block to `pipeline_out/results.csv` (L, W, H, side px, weight, result, crack, grade), so all captures open in one spreadsheet. Nothing is saved unless exactly 3 blocks are found.
+Also takes `--conf` (default 0.3 here), `--edge_frac` (default 0.10), `--weights`, `--ckpt`, `--side_weights`, `--nominal`, `--tol`, `--thresh`, `--threads`, `--backbone`, `--design`.
+Output: `pipeline_out/<timestamp>/` with `off.png`, `side.png`, `side_overlay.png`, `overlay.png` (with weight), `table.png` (the results window), `<Label>_crop.png`, `<Label>_mask.png`, `summary.json` (values incl. `weight_g`, `grade`, `class_grade`, warnings, per-step timings, model names). Every capture also adds one row per block to `pipeline_out/results.csv` (L, W, H, side px, weight, result, crack, grade), so all captures open in one spreadsheet. Nothing is saved unless exactly 3 blocks are found.
 
 ## Training (Google Colab, not on this PC)
 

@@ -2,8 +2,8 @@
 pipeline_ui.py - pipeline.py in one window: both cameras live on top, the results table below.
 Same measuring code as pipeline.py (pipeline.run / pipeline.save), same flags, same pipeline_out/ records.
 
-Live:     python pipeline_ui.py --cam 0 --side_cam 1 --calib calib.json --scale COM7 --height_mm 55
-Photos:   python pipeline_ui.py --img off.png --side_img side.png --calib calib.json --height_mm 55
+Live:     python pipeline_ui.py --cam 0 --side_cam 1 --calib calib.json --scale COM7
+Photos:   python pipeline_ui.py --img off.png --side_img side.png --calib calib.json
 
 SPACE / Capture: run everything on the current frames (top + side + load cells), save if 3 blocks are found.
 R / Live: back to the live view after a capture.   Q / Esc: quit.
@@ -74,7 +74,7 @@ class Still:
 
 class Scale:
     """Load cells polled every 0.5 s in a thread (shown live). capture() takes a fresh reading and falls back to
-    the live one when it is under 2 s old, like pipeline.run_camera."""
+    the live one when it is under 2 s old, so one bad read at capture does not lose the weight."""
     def __init__(self, ser):
         from loadcell import ScaleError, read_weights
         self.ser, self.read, self.Err = ser, read_weights, ScaleError
@@ -330,7 +330,7 @@ class App:
                 res["warnings"].append(werr if weights else f"no weight: {werr}")
             saved = None
             if res["status"] == "ok":
-                pipeline.save(res, off, None, self.out, self.meta)    # same files + results.csv as pipeline.py
+                pipeline.save(res, off, self.out, self.meta)    # same files + results.csv as pipeline.py
                 dirs = [d for d in glob.glob(os.path.join(self.out, "*")) if os.path.isdir(d)]
                 saved = max(dirs, key=os.path.getmtime) if dirs else None
             else:
@@ -373,13 +373,11 @@ class App:
             tag = "fail" if tol == "fail" or grade == "Reject" else "pass" if tol == "pass" else \
                 "none" if tol is None else "other"
             self.table.insert("", "end", tags=(tag,), values=(
-                b["label"], fmt(b.get("L_mm")), fmt(b.get("W_mm")), pipeline.h_cell(b, res), fmt(b.get("weight_g")),
+                b["label"], fmt(b.get("L_mm")), fmt(b.get("W_mm")), pipeline.h_cell(b), fmt(b.get("weight_g")),
                 grade))
 
         notes = ([f"{res['status']}: {res['message']}  (not saved)"] if res["status"] != "ok" else []) \
             + list(res.get("warnings", []))
-        if any(pipeline.h_cell(b, res).endswith("*") for b in res["blocks"]):
-            notes.append(f"H * = assumed --height_mm {res['height_mm']:g}, not measured")
         self._set_notes(notes or ["No warnings."])
         if saved:
             self.saved_dir = saved
@@ -427,7 +425,6 @@ def main():
     ap.add_argument("--design", default="d1", choices=("d1", "d2", "d3", "none"))
     ap.add_argument("--calib", default="calib.json")
     ap.add_argument("--scale_ref", type=float, help="ArUco marker black-square side in mm (measured)")
-    ap.add_argument("--height_mm", type=float, help="assumed block height when height is not measured")
     ap.add_argument("--nominal", help="L,W,H mm (from the standard)")
     ap.add_argument("--tol", help="L,W,H tolerance mm (from the standard)")
     ap.add_argument("--conf", type=float, default=0.3)
@@ -462,7 +459,7 @@ def main():
     fn, device = load_predict_fn(a.ckpt, a.backbone, a.threads)
     triple = lambda s: tuple(map(float, s.split(","))) if s else None
     kw = dict(model=YOLO(a.weights), predict_fn=fn, calib=load_calib(a.calib, warn=True), scale_ref=a.scale_ref,
-              height_mm=a.height_mm, nominal=triple(a.nominal), tol=triple(a.tol), thresh=a.thresh,
+              nominal=triple(a.nominal), tol=triple(a.tol), thresh=a.thresh,
               conf=a.conf, edge_frac=a.edge_frac, side_model=YOLO(a.side_weights) if use_side else None,
               nominal_g=a.nominal_g, tol_g=a.tol_g, classify=designs.load(a.design, grader) if grader else None)
     meta = dict(weights=os.path.basename(a.weights), ckpt=os.path.basename(a.ckpt), backbone=a.backbone,

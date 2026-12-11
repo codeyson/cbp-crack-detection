@@ -12,7 +12,6 @@ import zipfile
 
 REPO = "https://github.com/codeyson/cbp-crack-detection/releases/download"
 FILES = [("models-v1", "best.pt"),                          # block detector (default)
-         ("models-v1", "STABLE_block_yolov8n_best.pt"),     # older block detector, use with --weights
          ("models-v1", "unet_efficientnet-b0_best.pth"),    # crack U-Net
          ("models-v1", "height_detection.pt"),              # side-camera height detector
          ("designs-v1", "d1_mobilenet_v3_large.pth"),       # evaluation designs (evaluation/README.md)

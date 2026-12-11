@@ -1,26 +1,25 @@
-﻿"""
+"""
 dimensions.py - length / width / height of each block in mm (objective 1.2).
 
 L, W : top camera. Block outline inside each YOLO box, corrected for the side wall a wide lens sees on
        blocks away from the image centre, then pixels -> mm at the block's TOP-FACE plane.
-H    : line laser at an angle. On a block top the laser line shifts sideways in proportion to the height.
-       Shift (px) is measured against the line on the bed between blocks; shift -> mm comes from a fit on
-       objects of known height (--fit_laser).
+H    : side camera, lens about level with the blocks. Front-face height in px -> mm from side_coef
+       (--known_mm for one block, or --fit_side on several caliper-measured heights).
 
 Scale (mm/px), pick one:
   --scale_ref 50      ArUco marker (DICT_4X4_50, id any) lying on the bed, black square side measured as 50 mm.
                       Works on phone photos. --save_calib stores the scale so later runs need no marker.
-  --calib calib.json  stored values: K, dist (from --calibrate_camera), mm_per_px_bed, cam_height_mm, laser_coef
+  --calib calib.json  stored values: K, dist (from --calibrate_camera), mm_per_px_bed, cam_height_mm, side_coef
 
 Examples:
   python dimensions.py --make_marker marker.png                       (print it, measure the black square)
-  python dimensions.py --img rig.jpg --scale_ref 50 --height_mm 60
-  python dimensions.py --img off.jpg --laser_on on.jpg --calib calib.json
+  python dimensions.py --img top.jpg --side_img side.jpg --calib calib.json
+  python dimensions.py --side_img side.jpg --known_mm 60.2 --block Middle --calib calib.json
   python dimensions.py --calibrate_camera checker_photos/ --board 9x6 --square_mm 25 --calib calib.json
-  python dimensions.py --fit_laser laser_samples.csv --calib calib.json   (CSV rows: shift_px,height_mm)
+  python dimensions.py --fit_side side_samples.csv --calib calib.json   (CSV rows: side_px,height_mm)
   python dimensions.py --selftest
 
-Height used for the mm scale: laser height if measured, else --height_mm, else none (warned, L/W too large).
+The measured H also corrects L/W for the top-face plane; without it L/W read too large (warned).
 """
 import argparse
 import glob
@@ -42,7 +41,7 @@ def load_calib(path, warn=False):
         with open(path) as f:
             return json.load(f)
     if warn and path:
-        print(f"WARNING: {path} not found (run from the repo folder?): no stored scale, no side/laser height")
+        print(f"WARNING: {path} not found (run from the repo folder?): no stored scale, no side-camera height")
     return {}
 
 
@@ -146,42 +145,8 @@ def top_face_mm(rect, centre, mm_per_px_bed, cam_height_mm=None, height_mm=None)
 
 
 # ---------------------------------------------------------------------------------------------------- H
-def laser_line(on, off, min_peak=25, win=3):
-    """Row of the laser line in every column (sub-pixel), NaN where too weak. The line must run roughly
-    left-right across the image. Uses the brightest channel of on - off, so red or green lasers both work."""
-    diff = np.clip(on.astype(np.int16) - off.astype(np.int16), 0, None).max(axis=2).astype(np.float32)
-    diff = cv2.GaussianBlur(diff, (1, 5), 0)
-    peak = diff.argmax(axis=0)
-    rows = np.full(diff.shape[1], np.nan)
-    for x in np.nonzero(diff[peak, np.arange(diff.shape[1])] >= min_peak)[0]:
-        r0, r1 = max(0, peak[x] - win), min(diff.shape[0], peak[x] + win + 1)
-        wts = diff[r0:r1, x]
-        rows[x] = (np.arange(r0, r1) * wts).sum() / wts.sum()    # centroid around the peak
-    return rows
-
-
-def laser_shifts(rows, boxes, margin_frac=0.15):
-    """Median shift (px) of the laser line on each block vs a straight line fitted to the bed points
-    (columns outside every box). Signed: the sign is fixed by the laser side and the calibration absorbs it."""
-    xs = np.arange(len(rows))
-    bed = ~np.isnan(rows)
-    for x1, _, x2, _ in boxes:
-        bed &= ~((xs >= x1) & (xs < x2))
-    if bed.sum() < 10:
-        return [None] * len(boxes)
-    fit = np.polyfit(xs[bed], rows[bed], 1)
-    out = []
-    for x1, _, x2, _ in boxes:
-        m = int(margin_frac * (x2 - x1))
-        cols = xs[x1 + m:x2 - m]
-        sh = np.polyval(fit, cols) - rows[x1 + m:x2 - m]
-        sh = sh[~np.isnan(sh)]
-        out.append(float(np.median(sh)) if len(sh) >= 5 else None)   # median: cracks/chips on the line
-    return out
-
-
-def fit_laser(csv_path, x_name="shift_px"):
-    """CSV rows <x_name>,height_mm (a header line is fine) -> linear coef and residuals. Also used for the side camera."""
+def fit_line(csv_path, x_name):
+    """CSV rows <x_name>,height_mm (a header line is fine) -> linear coef and residuals."""
     d = np.genfromtxt(csv_path, delimiter=",", skip_header=0, invalid_raise=False)
     d = d[~np.isnan(d).any(axis=1)]
     coef = np.polyfit(d[:, 0], d[:, 1], 1)
@@ -221,7 +186,6 @@ def side_heights(img, model, conf=0.5, flip=False, mid_frac=0.7, search_frac=0.0
 def draw_side(img, res):
     """Side photo: YOLO boxes, the measured top/bottom edges (red) and the height in mm (res["side_coef"]), or
     "not calibrated" (--known_mm / --fit_side)."""
-    """Side photo: YOLO boxes, the measured top/bottom edges (red) and the height in px (mm is on the top overlay)."""
     vis = draw_overlay(img, res)
     s = max(0.6, vis.shape[1] / 1500.0)
     for b in res["blocks"]:
@@ -276,10 +240,10 @@ def check_tolerance(dims, nominal=None, tol=None):
     return ("fail" if reasons else "pass"), reasons
 
 
-def measure(img, model, calib, scale_ref=None, laser_on=None, height_mm=None, nominal=None, tol=None,
-            min_fill=0.85, side=None, side_model=None, **det_kw):
-    """img = laser-OFF frame (BGR). Returns {"status", "message", "warnings", "blocks"}; status from detect_blocks.
-    side = side-camera frame + side_model (height YOLO): its height replaces the laser's when calibrated (side_coef)."""
+def measure(img, model, calib, scale_ref=None, nominal=None, tol=None, min_fill=0.85, side=None, side_model=None,
+            **det_kw):
+    """img = top-camera frame (BGR). Returns {"status", "message", "warnings", "blocks"}; status from detect_blocks.
+    side = side-camera frame + side_model (height YOLO): H in mm when calibrated (side_coef)."""
     img = undistort(img, calib)
     sc = dict(calib)
     m = marker_scale(img, scale_ref or 1.0, calib)    # looked for even without --scale_ref: a marker is never a block
@@ -293,35 +257,26 @@ def measure(img, model, calib, scale_ref=None, laser_on=None, height_mm=None, no
         raise SystemExit("no scale: use --scale_ref or a --calib with mm_per_px_bed (see --save_calib)")
     res = detect_blocks(img, model, **det_kw)
     warn = []
-    shifts = [None] * len(res["blocks"])
-    if laser_on is not None:
-        shifts = laser_shifts(laser_line(undistort(laser_on, calib), img), [b["box"] for b in res["blocks"]])
-        if "laser_coef" not in sc:
-            warn.append("laser not calibrated (--fit_laser): height not measured, shift_px only")
     if side is not None:
         warn += side_height(res, side, side_model, sc, det_kw.get("conf", 0.5))
     if not sc.get("cam_height_mm"):
         warn.append("camera height unknown: no side-wall/height correction, L/W read too large")
     cxy = (np.array(sc["K"])[:2, 2] if "K" in sc else np.array(img.shape[1::-1]) / 2)
-    for b, sh in zip(res["blocks"], shifts):
-        H, src = b.get("H_mm"), b.get("H_source")      # side camera (when calibrated) wins over the laser
-        if H is None:
-            H = float(np.polyval(sc["laser_coef"], sh)) if sh is not None and "laser_coef" in sc else None
-            src = "laser" if H is not None else "not measured"
-        b.update(shift_px=sh, H_mm=H, H_source=src)
+    for b in res["blocks"]:
+        H = b.setdefault("H_mm", None)
+        b.setdefault("H_source", "not measured")
         out = outline_rect(img, b["box"])
         if out is None:
             b.update(L_mm=None, W_mm=None, tolerance="no_outline", reasons=["outline not found"])
             continue
         rect, b["fill"] = out
         b["rect"] = rect
-        b["L_mm"], b["W_mm"] = top_face_mm(rect, cxy, sc["mm_per_px_bed"], sc.get("cam_height_mm"),
-                                           H if H is not None else height_mm)
+        b["L_mm"], b["W_mm"] = top_face_mm(rect, cxy, sc["mm_per_px_bed"], sc.get("cam_height_mm"), H)
         b["tolerance"], b["reasons"] = check_tolerance((b["L_mm"], b["W_mm"], H), nominal, tol)
         if b["fill"] < min_fill:                       # do not trust L/W from a non-rectangular outline
             b["tolerance"], b["reasons"] = "bad_outline", [f"outline fills {b['fill']:.2f} of its rectangle"]
-    if height_mm is None and not any(b.get("H_mm") for b in res["blocks"]) and sc.get("cam_height_mm"):
-        warn.append("no block height (laser or --height_mm): L/W read too large")
+    if not any(b["H_mm"] for b in res["blocks"]) and sc.get("cam_height_mm"):
+        warn.append("no block height (side camera): L/W read too large")
     res.update(warnings=warn, image=img, mm_per_px_bed=sc["mm_per_px_bed"], cam_height_mm=sc.get("cam_height_mm"))
     return res
 
@@ -350,13 +305,12 @@ def save(res, out, stem):
     cv2.imwrite(f"{out}/{stem}_dims.png", draw(res["image"], res))
     if "side" in res:
         cv2.imwrite(f"{out}/{stem}_side.png", draw_side(res["side"]["image"], res["side"]))
-    keep = ("label", "box", "L_mm", "W_mm", "H_mm", "H_source", "shift_px", "side_px", "fill", "tolerance", "reasons")
+    keep = ("label", "box", "L_mm", "W_mm", "H_mm", "H_source", "side_px", "fill", "tolerance", "reasons")
     blocks = [{k: (list(map(int, b[k])) if k == "box" else b.get(k)) for k in keep} for b in res["blocks"]]
     with open(f"{out}/{stem}_dims.json", "w") as f:
         json.dump(dict(status=res["status"], message=res["message"], warnings=res["warnings"], blocks=blocks), f, indent=1)
     for b in blocks:
-        print(f"  {b['label']}: L {b['L_mm']}  W {b['W_mm']}  H {b['H_mm']} ({b['H_source']}, shift {b['shift_px']}, "
-              f"side {b['side_px']})"
+        print(f"  {b['label']}: L {b['L_mm']}  W {b['W_mm']}  H {b['H_mm']} ({b['H_source']}, side {b['side_px']})"
               f"  {b['tolerance']} {b['reasons'] or ''}")
     for w in res["warnings"]:
         print("  WARNING:", w)
@@ -384,54 +338,30 @@ def selftest():
         boxes.append([x, y, x + w, y + h])
     img = np.clip(img.astype(np.int16) + rng.normal(0, 4, img.shape).astype(np.int16), 0, 255).astype(np.uint8)
     calib = dict(mm_per_px_bed=mpp, cam_height_mm=Z)
-    r = measure(img, FakeYOLO(boxes), calib, height_mm=hgt)
-    assert r["status"] == "ok", r["status"]
-    for b in r["blocks"]:
-        assert abs(b["L_mm"] - 200) < 0.6 and abs(b["W_mm"] - 100) < 0.6, (b["label"], b["L_mm"], b["W_mm"])
-    assert all(b["fill"] > 0.95 for b in r["blocks"]), [b["fill"] for b in r["blocks"]]
-    naive = top_face_mm(r["blocks"][0]["rect"], c, mpp)              # no correction: side wall counted
+    for b in boxes:                                                  # L/W with the true height
+        rect, fill = outline_rect(img, b)
+        L, W = top_face_mm(rect, c, mpp, Z, hgt)
+        assert abs(L - 200) < 0.6 and abs(W - 100) < 0.6 and fill > 0.95, (b, L, W, fill)
+    naive = top_face_mm(outline_rect(img, boxes[0])[0], c, mpp)              # no correction: side wall counted
     assert naive[0] > 210, naive
 
-    # 2. Laser: bed line slightly tilted; on each block the line moves up by k px per mm of height.
-    k = 3.7
-    off = np.full((H_, W_, 3), 60, np.uint8)
-    on = off.copy()
-    true_h = [55.0, 60.0, 80.0]
-    rows = 600 + 0.02 * np.arange(W_)
-    for (x1, _, x2, _), hh in zip(boxes, true_h):
-        rows[x1:x2] -= k * hh
-    yy = np.arange(H_)[:, None]
-    on[..., 1] = np.clip(60 + 150 * np.exp(-((yy - rows[None, :]) ** 2) / 4), 0, 255).astype(np.uint8)
-    sh = laser_shifts(laser_line(on, off), boxes)
-    for s_, hh in zip(sh, true_h):
-        assert abs(s_ / k - hh) < 0.3, (s_ / k, hh)
 
-    # 3. Laser fit, full measure with the laser frame, tolerance check
-    import tempfile
-    p = os.path.join(tempfile.mkdtemp(), "s.csv")
-    np.savetxt(p, [[k * h, h] for h in (0, 20, 40, 60, 80)], delimiter=",")
-    coef = fit_laser(p)
-    assert abs(np.polyval(coef, k * 50) - 50) < 1e-6
-    on_scene = np.clip(img.astype(np.int16) + (on.astype(np.int16) - off), 0, 255).astype(np.uint8)
-    r = measure(img, FakeYOLO(boxes), dict(calib, laser_coef=coef), laser_on=on_scene,
-                nominal=(200, 100, 60), tol=(1.6, 1.6, 3.2))
-    assert [round(b["H_mm"]) for b in r["blocks"]] == [55, 60, 80], [b["H_mm"] for b in r["blocks"]]
-    assert [b["tolerance"] for b in r["blocks"]] == ["fail", "pass", "fail"], [b["reasons"] for b in r["blocks"]]
+    # 2. Tolerance check
     assert check_tolerance((200, 100, None), (200, 100, 60), (1, 1, 1)) == ("pass", [])
     assert check_tolerance((200, 100, 60))[0] == "no_standard"
 
-    # 4. --save_calib stores the scale measure() used: same values as a separate marker_scale() pass
+    # 3. --save_calib stores the scale measure() used: same values as a separate marker_scale() pass
     mk = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(ARUCO), 0, 160)
     scene = img.copy()
     scene[20:220, 20:220] = 255
     scene[40:200, 40:200] = mk[..., None]                           # 160 px marker, say 40 mm -> 0.25 mm/px
-    r = measure(scene, FakeYOLO(boxes + [[20, 20, 220, 220]]), {}, scale_ref=40.0, height_mm=hgt)  # YOLO boxes the marker
+    r = measure(scene, FakeYOLO(boxes + [[20, 20, 220, 220]]), {}, scale_ref=40.0)  # YOLO boxes the marker
     assert r["status"] == "ok" and len(r["blocks"]) == 3, (r["status"], [b["box"] for b in r["blocks"]])
     assert calib_from(r) == calib_from(marker_scale(scene, 40.0, {})), (calib_from(r), marker_scale(scene, 40.0, {}))
     assert abs(calib_from(r)["mm_per_px_bed"] - 0.25) < 0.01, calib_from(r)
     assert calib_from(dict(status="no_marker")) == {}
 
-    # 5. Side camera: textured front faces 250/280/300 px tall on a bright backdrop + bed, each with a light 12 px
+    # 4. Side camera: textured front faces 250/280/300 px tall on a bright backdrop + bed, each with a light 12 px
     #    top-face strip above it (lens above the tops). YOLO boxes include the strip and are 4 px loose at the bottom.
     side = np.full((800, 1600, 3), 200, np.uint8)
     side[600:] = 225
@@ -445,13 +375,16 @@ def selftest():
     for b, hp in zip(s["blocks"], true_px):
         assert abs(b["h_px"] - hp) <= 2, (b["label"], b["h_px"], hp)   # strip and loose box ignored
     assert [b["label"] for b in side_heights(side, FakeYOLO(sboxes), flip=True)["blocks"]] == ["Right", "Middle", "Left"]
-    sp = p.replace("s.csv", "side.csv")
+    import tempfile
+    sp = os.path.join(tempfile.mkdtemp(), "side.csv")
     np.savetxt(sp, [[x, x / 5] for x in (250, 280, 300)], delimiter=",")   # 5 px per mm
-    coef = fit_laser(sp, "side_px")
-    r = measure(img, FakeYOLO(boxes), dict(calib, side_coef=coef), side=side, side_model=FakeYOLO(sboxes))
+    coef = fit_line(sp, "side_px")
+    r = measure(img, FakeYOLO(boxes), dict(calib, side_coef=coef), side=side, side_model=FakeYOLO(sboxes),
+                nominal=(200, 100, 60), tol=(1.6, 1.6, 3.2))
     assert [b["H_source"] for b in r["blocks"]] == ["side"] * 3, [b["H_source"] for b in r["blocks"]]
     assert [round(b["H_mm"]) for b in r["blocks"]] == [50, 56, 60], [b["H_mm"] for b in r["blocks"]]
-    r = measure(img, FakeYOLO(boxes), calib, height_mm=hgt, side=side, side_model=FakeYOLO(sboxes))
+    assert [b["tolerance"] for b in r["blocks"]] == ["fail", "fail", "pass"], [b["reasons"] for b in r["blocks"]]
+    r = measure(img, FakeYOLO(boxes), calib, side=side, side_model=FakeYOLO(sboxes))
     assert r["blocks"][0]["side_px"] and r["blocks"][0]["H_mm"] is None and any("--known_mm" in w for w in r["warnings"])
     assert draw_side(side, s).shape == side.shape
     assert np.polyval(one_block_coef(60.0, 300.0), 290.0) == 58.0
@@ -463,14 +396,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--weights", default="models/best.pt")
-    ap.add_argument("--img", help="laser-OFF photo")
-    ap.add_argument("--laser_on", help="same scene, laser ON (for height)")
+    ap.add_argument("--img", help="top-camera photo")
     ap.add_argument("--side_img", help="side-camera photo (for height); alone: print side_px per block for --fit_side")
     ap.add_argument("--side_weights", default="models/height_detection.pt", help="side-view YOLO")
     ap.add_argument("--calib", default="calib.json")
     ap.add_argument("--save_calib", action="store_true", help="store the --scale_ref result in --calib")
     ap.add_argument("--scale_ref", type=float, help="ArUco marker black-square side in mm (measured)")
-    ap.add_argument("--height_mm", type=float, help="assumed block height when there is no laser frame")
     ap.add_argument("--nominal", help="L,W,H mm, e.g. 200,100,60 (from the standard)")
     ap.add_argument("--tol", help="L,W,H tolerance mm, e.g. 1.6,1.6,3.2 (from the standard)")
     ap.add_argument("--conf", type=float, default=0.5)
@@ -478,7 +409,6 @@ def main():
     ap.add_argument("--calibrate_camera", metavar="DIR")
     ap.add_argument("--board", default="9x6", help="checkerboard INNER corners, cols x rows")
     ap.add_argument("--square_mm", type=float, default=25.0)
-    ap.add_argument("--fit_laser", metavar="CSV")
     ap.add_argument("--fit_side", metavar="CSV", help="rows side_px,height_mm -> side_coef in --calib")
     ap.add_argument("--known_mm", type=float, help="with --side_img: caliper height of --block -> side_coef (one block)")
     ap.add_argument("--block", default="Middle", choices=("Left", "Middle", "Right"), help="block measured for --known_mm")
@@ -493,10 +423,8 @@ def main():
                      f"then measure the black square side with calipers -> --scale_ref")
     if a.calibrate_camera:
         return save_calib(a.calib, **calibrate_camera(a.calibrate_camera, tuple(map(int, a.board.split("x"))), a.square_mm))
-    if a.fit_laser:
-        return save_calib(a.calib, laser_coef=fit_laser(a.fit_laser))
     if a.fit_side:
-        return save_calib(a.calib, side_coef=fit_laser(a.fit_side, "side_px"))
+        return save_calib(a.calib, side_coef=fit_line(a.fit_side, "side_px"))
     from ultralytics import YOLO
     triple = lambda s: tuple(map(float, s.split(","))) if s else None
     calib = load_calib(a.calib)
@@ -520,14 +448,13 @@ def main():
             print(f"  {b['label']}: side_px {b['h_px']:.1f}  (box {b['box_px']:.0f}){H}")
         print(f"{s['status']}: {s['message'] or 'ok'} -> {a.out}/{stem}_side.png")
         raise SystemExit(0 if s["status"] == "ok" else 1)
-    kw = dict(model=YOLO(a.weights), calib=calib, scale_ref=a.scale_ref, height_mm=a.height_mm,
+    kw = dict(model=YOLO(a.weights), calib=calib, scale_ref=a.scale_ref,
               nominal=triple(a.nominal), tol=triple(a.tol), conf=a.conf)
     if not a.img:
         ap.error("--img is required")
     img = cv2.imread(a.img)
     assert img is not None, f"could not read {a.img}"
-    on = cv2.imread(a.laser_on) if a.laser_on else None
-    res = measure(img, laser_on=on, side=side, side_model=side_model, **kw)
+    res = measure(img, side=side, side_model=side_model, **kw)
     if a.save_calib and a.scale_ref and calib_from(res):
         save_calib(a.calib, **calib_from(res))
     save(res, a.out, os.path.splitext(os.path.basename(a.img))[0])

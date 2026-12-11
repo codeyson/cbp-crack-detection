@@ -6,11 +6,9 @@ pipeline.py - one capture -> 3 blocks -> dimensions + weight + crack length + gr
     (evaluation/designs.py, default D1 = trade-off winner) -> overlay window + saved record
     grade: Reject when the L/W/H or weight tolerance check fails, else the classifier's A/B/C.
 
-Live:     python pipeline.py --cam 0          (models/best.pt + models/unet_efficientnet-b0_best.pth by default)
-          SPACE runs everything (laser off), L reruns with the current frame as the laser-ON frame, q quits.
-          --side_cam 1: second camera, side view, measures height (models/height_detection.pt); SPACE grabs both.
+Live:     python pipeline_ui.py (cameras + load cells, same run() / save()).
+Offline:  python pipeline.py --img top.png [--side_img side.png]
           --design d1|d2|d3|none: grade classifier (models/<design>_*.pth, default d1).
-Offline:  python pipeline.py --img captures/xxx_raw.png [--laser_on on.png] [--side_img side.png]
 Self-test: python pipeline.py --selftest
 
 Scale: --scale_ref (ArUco in frame) or mm_per_px_bed in --calib. Neither: dims skipped, crack length in px only.
@@ -24,23 +22,21 @@ import time
 import cv2
 import numpy as np
 
-from block_detect import detect_blocks, draw_overlay, open_camera
+from block_detect import detect_blocks, draw_overlay
 from crack_length import crack_length_mm
-from dimensions import draw as draw_dims, draw_side, load_calib, measure, side_height, side_heights, undistort
+from dimensions import draw as draw_dims, draw_side, load_calib, measure, side_height, undistort
 from infer import predict_tiled
 
 
-def run(off, model, predict_fn, calib, laser_on=None, scale_ref=None, height_mm=None, nominal=None, tol=None,
-        thresh=0.5, side=None, side_model=None, weights=None, nominal_g=None, tol_g=None, classify=None, **det_kw):
-    """off = laser-OFF frame (BGR). Returns measure()-style dict + per-block crack fields, "dims", "timings".
+def run(off, model, predict_fn, calib, scale_ref=None, nominal=None, tol=None, thresh=0.5, side=None, side_model=None, weights=None, nominal_g=None, tol_g=None, classify=None, **det_kw):
+    """off = top-camera frame (BGR). Returns measure()-style dict + per-block crack fields, "dims", "timings".
     weights: loadcell.read_weights() dict, read at capture time -> weight_g per block, tolerance fail when
     |weight_g - nominal_g| > tol_g. classify: image (BGR) -> "A"|"B"|"C" (designs.load), run on patches of the block
     interior (grade_patches); grade = "Reject" when the tolerance check failed, else the worst patch. Crack model and classifier only run when status == "ok"."""
     t0 = time.perf_counter()
     res = dict(status="no_scale")
     if scale_ref or "mm_per_px_bed" in calib:
-        res = measure(off, model, calib, scale_ref=scale_ref, laser_on=laser_on, height_mm=height_mm,
-                      nominal=nominal, tol=tol, side=side, side_model=side_model, **det_kw)
+        res = measure(off, model, calib, scale_ref=scale_ref, nominal=nominal, tol=tol, side=side, side_model=side_model, **det_kw)
     res["dims"] = res["status"] not in ("no_scale", "no_marker")
     if not res["dims"]:
         why = "ArUco marker not found" if res["status"] == "no_marker" else "no scale"
@@ -50,7 +46,6 @@ def run(off, model, predict_fn, calib, laser_on=None, scale_ref=None, height_mm=
         if side is not None:                                          # height needs no top-view scale
             res["warnings"] += side_height(res, side, side_model, calib, det_kw.get("conf", 0.5))
     res["timings"] = {"detect_dims_s": round(time.perf_counter() - t0, 3)}
-    res["height_mm"] = height_mm                                      # shown as the assumed H in draw_table
     if weights:
         add_weights(res, weights, nominal_g, tol_g)
     if res["status"] != "ok":
@@ -61,7 +56,7 @@ def run(off, model, predict_fn, calib, laser_on=None, scale_ref=None, height_mm=
         t = time.perf_counter()
         prob = predict_tiled(cv2.cvtColor(b["crop"], cv2.COLOR_BGR2RGB), predict_fn)
         b["mask"] = prob > thresh
-        h = b.get("H_mm") or height_mm
+        h = b.get("H_mm")
         mpp = None
         if res["dims"]:   # crack lies on the top face: bed scale * (Z - h) / Z
             mpp = res["mm_per_px_bed"] *((Z - h) / Z if Z and h else 1.0)
@@ -74,7 +69,7 @@ def run(off, model, predict_fn, calib, laser_on=None, scale_ref=None, height_mm=
             b["class_grade"], b["grade_patches"] = grade_patches(classify, b["crop"], b["interior"])
             b["grade"] = "Reject" if b.get("tolerance") == "fail" else b["class_grade"]
             res["timings"][f"grade_{b['label']}_s"] = round(time.perf_counter() - t, 3)
-    if res["dims"] and not all(Z and (b.get("H_mm") or height_mm) for b in res["blocks"]):
+    if res["dims"] and not all(Z and b.get("H_mm") for b in res["blocks"]):
         res["warnings"].append("crack mm uses the bed scale (no camera height or block height): reads too long")
     return res
 
@@ -140,12 +135,10 @@ def draw(res):
 
 def draw_table(res):
     """Results window: one row per block, L/W/H (mm), weight (g), PASS/FAIL, then why values are missing (status,
-    warnings). H: measured mm, else the uncalibrated side-camera height in px, else --height_mm marked * (assumed)."""
+    warnings). H: side-camera mm, "-" until calibrated."""
     cols = [("Block", 20), ("L (mm)", 150), ("W (mm)", 270), ("H (mm)", 390), ("Weight (g)", 510), ("Result", 680),
             ("Grade", 830)]
     notes = ([f"{res['status']}: {res['message']}"] if res["status"] != "ok" else []) + list(res.get("warnings", []))
-    if any(h_cell(b, res).endswith("*") for b in res["blocks"]):
-        notes.append(f"H * = assumed --height_mm {res['height_mm']:g}, not measured")
     notes = [ln for n in notes for ln in textwrap.wrap(n, 95)]
     img = np.full((70 + 50 * len(res["blocks"]) + 26 * len(notes) + (10 if notes else 0), 960, 3), 255, np.uint8)
     f = lambda v: "-" if v is None else f"{v:.1f}"
@@ -158,7 +151,7 @@ def draw_table(res):
         tol = b.get("tolerance")
         result, col = {"pass": ("PASS", (0, 160, 0)), "fail": ("FAIL", (0, 0, 220)), None: ("-", (0, 0, 0))}.get(
             tol, (tol, (0, 140, 255)))
-        for t, (_, x) in zip([b["label"], f(b.get("L_mm")), f(b.get("W_mm")), h_cell(b, res), f(b.get("weight_g"))],
+        for t, (_, x) in zip([b["label"], f(b.get("L_mm")), f(b.get("W_mm")), h_cell(b), f(b.get("weight_g"))],
                              cols):
             put(t, x, y)
         put(result, cols[-2][1], y, col)
@@ -170,24 +163,20 @@ def draw_table(res):
     return img
 
 
-def h_cell(b, res):
-    if b.get("H_mm") is not None:
-        return f"{b['H_mm']:.1f}"
-    return "-" if res.get("height_mm") is None else f"{res['height_mm']:g}*"
+def h_cell(b):
+    return "-" if b.get("H_mm") is None else f"{b['H_mm']:.1f}"
 
 
-def save(res, off, laser_on, out, meta):
+def save(res, off, out, meta):
     d = os.path.join(out, time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(d, exist_ok=True)
     cv2.imwrite(f"{d}/off.png", off)
-    if laser_on is not None:
-        cv2.imwrite(f"{d}/laser.png", laser_on)
     if "side" in res:
         cv2.imwrite(f"{d}/side.png", res["side"]["image"])
         cv2.imwrite(f"{d}/side_overlay.png", draw_side(res["side"]["image"], res["side"]))
     cv2.imwrite(f"{d}/overlay.png", draw(res))
     cv2.imwrite(f"{d}/table.png", draw_table(res))
-    keep = ("label", "L_mm", "W_mm", "H_mm", "H_source", "shift_px", "side_px", "fill", "tolerance", "reasons",
+    keep = ("label", "L_mm", "W_mm", "H_mm", "H_source", "side_px", "fill", "tolerance", "reasons",
             "crack_mm", "crack_px", "crack_pieces", "crack_mm_per_px", "weight_g", "class_grade", "grade_patches", "grade")
     blocks = []
     for b in res["blocks"]:
@@ -226,76 +215,6 @@ def log_csv(out, d, blocks):
             row = dict(b, capture=os.path.basename(d), reasons="; ".join(b.get("reasons") or []))
             w.writerow(["" if row.get(k) is None else round(row[k], 2) if isinstance(row[k], float) else row[k]
                         for k in CSV_COLS])
-
-
-def run_camera(cam, out, meta, side_cam=None, scale=None, **kw):
-    """Preview shows the YOLO boxes. SPACE: full pipeline on the laser-OFF frame (+ side frame). L: rerun with
-    laser ON. q quits. side_cam: second camera, side view, preview shows its measured edges and height in px.
-    scale: open load-cell serial port (loadcell.open_scale); preview shows the live weights, SPACE reads them."""
-    from loadcell import ScaleError, read_weights
-
-    def weigh():
-        try:
-            return read_weights(scale), None
-        except ScaleError as e:
-            print("WARNING:", e)
-            return None, str(e)
-
-    live, live_t, last, weights, werr = None, 0.0, 0.0, None, None
-    cap, frame = open_camera(cam)
-    side_cap, side_frame = open_camera(side_cam) if side_cam is not None else (None, None)
-    off, side, ok = None, None, True
-    det_kw = {k: kw[k] for k in ("model", "conf")}
-    fx = 1280 / frame.shape[1]
-    while ok:
-        pv = cv2.resize(draw_overlay(frame, detect_blocks(frame, **det_kw)), None, fx=fx, fy=fx)
-        if scale is not None:
-            if time.monotonic() - last > 0.5:                         # poll, not every frame
-                live, _ = weigh()
-                last = time.monotonic()
-                if live is not None:
-                    live_t = last
-            t = "load cells: no reading" if live is None else (
-                f"L {live['Left']:.1f}  M {live['Middle']:.1f}  R {live['Right']:.1f} g  "
-                + ("stable" if live["stable"] else "NOT stable"))
-            cv2.putText(pv, t, (10, pv.shape[0] - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-                        (0, 200, 0) if live and live["stable"] else (0, 0, 255), 2)
-        cv2.imshow("pipeline (SPACE run, L laser frame, q quit)", pv)
-        if side_cap is not None:
-            sv = draw_side(side_frame, dict(side_heights(side_frame, kw["side_model"], conf=kw["conf"],
-                                                         flip=kw["calib"].get("side_flip", False)),
-                                            side_coef=kw["calib"].get("side_coef")))
-            cv2.imshow("side camera (height)", cv2.resize(sv, None, fx=960 / sv.shape[1], fy=960 / sv.shape[1]))
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        if key == ord("l") and off is None:
-            print("press SPACE (laser off) first")
-        elif key in (ord(" "), ord("l")):
-            if key == ord(" "):
-                off = frame.copy()
-                side = side_frame.copy() if side_cap is not None else None
-                weights, werr = weigh() if scale is not None else (None, None)
-                age = time.monotonic() - live_t
-                if weights is None and live is not None and age < 2.0:  # one bad read at SPACE: the preview's is fine
-                    weights, werr = live, f"weight from the live reading {age:.1f} s before capture ({werr})"
-            on = frame.copy() if key == ord("l") else None
-            res = run(off, laser_on=on, side=side, weights=weights, **kw)
-            if werr:
-                res["warnings"].append(werr if weights else f"no weight: {werr}")
-            if res["status"] == "ok":
-                save(res, off, on, out, meta)
-            else:
-                print(f"not saved: {res['message']}  {res['warnings']}")
-            cv2.imshow("result", cv2.resize(draw(res), None, fx=fx, fy=fx))
-            cv2.imshow("results", draw_table(res))
-        ok, frame = cap.read()
-        if side_cap is not None:
-            ok, side_frame = side_cap.read()
-    cap.release()
-    if side_cap is not None:
-        side_cap.release()
-    cv2.destroyAllWindows()
 
 
 def selftest():
@@ -364,16 +283,14 @@ def selftest():
     r = run(img, yolo, dark, {}, side=side, side_model=FakeYOLO(sboxes))                             # side not calibrated
     assert all(b.get("H_mm") is None and abs(b["side_px"] - 250) < 3 for b in r["blocks"])
     assert draw(r).shape == img.shape
-    assert all(h_cell(b, r) == "-" for b in r["blocks"])             # uncalibrated: no px in the table
+    assert all(h_cell(b) == "-" for b in r["blocks"])             # uncalibrated: no px in the table
     t = draw_table(r)                                                # warnings say why: taller than 3 bare rows
     assert t.shape[0] > 70 + 50 * 3 and any("known_mm" in w for w in r["warnings"]), r["warnings"]
-    r2 = run(img, yolo, dark, dict(mm_per_px_bed=0.5), height_mm=55)  # no side camera: assumed height, marked *
-    assert [h_cell(b, r2) for b in r2["blocks"]] == ["55*"] * 3 and draw_table(r2).ndim == 3
     from dimensions import load_calib
     assert load_calib(os.path.join(tempfile.mkdtemp(), "nope.json"), warn=True) == {}
 
     d = tempfile.mkdtemp()                                            # what is saved after a capture
-    save(r, img, None, d, {})
+    save(r, img, d, {})
     d = os.path.join(d, next(n for n in os.listdir(d) if n != "results.csv"))
     with open(f"{d}/summary.json") as f:
         saved = json.load(f)["blocks"]
@@ -381,7 +298,7 @@ def selftest():
     assert "weight_g" in saved[0] and "grade" in saved[0]
     assert os.path.exists(f"{d}/table.png")
     r = run(img, yolo, dark, dict(mm_per_px_bed=0.5), weights=w)      # weight lands in results.csv
-    save(r, img, None, os.path.dirname(d), {})
+    save(r, img, os.path.dirname(d), {})
     import csv
     with open(os.path.join(os.path.dirname(d), "results.csv")) as f:
         rows = list(csv.DictReader(f))
@@ -396,24 +313,15 @@ def report_setup(calib, a, use_side, scale):
     dims = (f"ON (--scale_ref {a.scale_ref:g} mm marker)" if a.scale_ref else
             f"ON (mm_per_px_bed {calib['mm_per_px_bed']:.4f})" if "mm_per_px_bed" in calib else
             "OFF: no mm_per_px_bed in the calib file and no --scale_ref (dimensions.py --save_calib)")
-    if use_side and "side_coef" in calib:
-        h = "side camera, calibrated"
-    elif "laser_coef" in calib:
-        h = "laser (press L after SPACE)"
-    else:
-        h = ("side camera NOT calibrated: H shows - (dimensions.py --known_mm)" if use_side else "not measured")
-        if a.height_mm is not None:
-            h += f"; table shows the assumed --height_mm {a.height_mm:g}*"
+    h = ("not measured (no side camera)" if not use_side else "side camera, calibrated" if "side_coef" in calib
+         else "side camera NOT calibrated: H shows - (dimensions.py --known_mm)")
     print(f"setup: L/W {dims}\n       H {h}\n       weight {'on ' + a.scale if scale is not None else 'off (no --scale)'}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--cam", type=int)
-    ap.add_argument("--img", help="laser-OFF photo")
-    ap.add_argument("--laser_on", help="same scene, laser ON (for height)")
-    ap.add_argument("--side_cam", type=int, help="second webcam index, side view (height)")
+    ap.add_argument("--img", help="top-camera photo")
     ap.add_argument("--side_img", help="side-view photo of the same scene (height)")
     ap.add_argument("--side_weights", default="models/height_detection.pt", help="side-view YOLO")
     ap.add_argument("--weights", default="models/best.pt", help="YOLO block detector")
@@ -423,7 +331,6 @@ def main():
                     help="grade classifier (evaluation/designs.py); d1 won the trade-off; none = no grading")
     ap.add_argument("--calib", default="calib.json")
     ap.add_argument("--scale_ref", type=float, help="ArUco marker black-square side in mm (measured)")
-    ap.add_argument("--height_mm", type=float, help="assumed block height when there is no laser frame")
     ap.add_argument("--nominal", help="L,W,H mm (from the standard)")
     ap.add_argument("--tol", help="L,W,H tolerance mm (from the standard)")
     ap.add_argument("--conf", type=float, default=0.3, help="YOLO confidence threshold")
@@ -431,13 +338,10 @@ def main():
     ap.add_argument("--edge_frac", type=float, default=0.10, help="ignore this fraction of each box side (walls, shadows)")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads (0 = library default)")
     ap.add_argument("--out", default="pipeline_out")
-    ap.add_argument("--scale", help="load-cell ESP32 serial port, e.g. COM5 (weight per block)")
-    ap.add_argument("--nominal_g", type=float, help="block weight from the standard, g")
-    ap.add_argument("--tol_g", type=float, help="weight tolerance, g")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
-    use_side = a.side_cam is not None or a.side_img
+    use_side = bool(a.side_img)
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "evaluation"))
     import designs
@@ -445,47 +349,29 @@ def main():
     for p in (a.weights, a.ckpt) + ((a.side_weights,) if use_side else ()) + ((grader,) if grader else ()):
         if not os.path.exists(p):
             ap.error(f"{p} not found: run  python download_models.py")
-    scale = None
-    if a.scale:
-        from loadcell import ScaleError, open_scale, read_weights
-        try:
-            scale = open_scale(a.scale)
-        except ScaleError as e:
-            ap.error(str(e))
     from ultralytics import YOLO
     from infer import load_predict_fn
     fn, device = load_predict_fn(a.ckpt, a.backbone, a.threads)
     triple = lambda s: tuple(map(float, s.split(","))) if s else None
     kw = dict(model=YOLO(a.weights), predict_fn=fn, calib=load_calib(a.calib, warn=True), scale_ref=a.scale_ref,
-              height_mm=a.height_mm, nominal=triple(a.nominal), tol=triple(a.tol), thresh=a.thresh,
+              nominal=triple(a.nominal), tol=triple(a.tol), thresh=a.thresh,
               conf=a.conf, edge_frac=a.edge_frac, side_model=YOLO(a.side_weights) if use_side else None,
-              nominal_g=a.nominal_g, tol_g=a.tol_g, classify=designs.load(a.design, grader) if grader else None)
+              classify=designs.load(a.design, grader) if grader else None)
     meta = dict(weights=os.path.basename(a.weights), ckpt=os.path.basename(a.ckpt), backbone=a.backbone,
                 thresh=a.thresh, edge_frac=a.edge_frac, device=device, design=a.design,
                 **({"side_weights": os.path.basename(a.side_weights)} if use_side else {}))
-    report_setup(kw["calib"], a, use_side, scale)
-    if a.cam is not None:
-        return run_camera(a.cam, a.out, meta, side_cam=a.side_cam, scale=scale, **kw)
+    report_setup(kw["calib"], a, use_side, None)
     if not a.img:
-        ap.error("--img or --cam is required")
+        ap.error("--img is required (live: pipeline_ui.py)")
     off = cv2.imread(a.img)
     assert off is not None, f"could not read {a.img}"
-    on = cv2.imread(a.laser_on) if a.laser_on else None
     side = cv2.imread(a.side_img) if a.side_img else None
     assert a.side_img is None or side is not None, f"could not read {a.side_img}"
-    weights, werr = None, None
-    if scale is not None:
-        try:
-            weights = read_weights(scale)
-        except ScaleError as e:
-            werr = f"no weight: {e}"
-    res = run(off, laser_on=on, side=side, weights=weights, **kw)
-    if werr:
-        res["warnings"].append(werr)
+    res = run(off, side=side, **kw)
     if res["status"] != "ok":
         print(f"{res['status']}: {res['message']}  {res['warnings']}")
         raise SystemExit(1)
-    save(res, off, on, a.out, meta)
+    save(res, off, a.out, meta)
 
 
 if __name__ == "__main__":
