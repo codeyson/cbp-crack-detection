@@ -1,12 +1,11 @@
 """
-crack_length.py - crack mask -> total crack length in mm -> grade
+crack_length.py - crack mask -> total crack length in mm (reported; the grade comes from the classifier)
 
     mask -> keep block interior -> fill small holes, drop small blobs -> skeleton (1 px centre line)
          -> prune short side spurs -> length in px (straight step 1, diagonal sqrt2) -> x mm_per_px
 
-    from crack_length import crack_length_mm, grade_from_length
+    from crack_length import crack_length_mm
     res = crack_length_mm(mask, mm_per_px=0.10, valid_region=block["interior"])
-    grade = grade_from_length(res["length_mm"], thr_a_mm, thr_b_mm)
 
 Self-test: python crack_length.py      Dependencies: numpy, scipy, scikit-image
 
@@ -74,16 +73,6 @@ def crack_length_mm(mask, mm_per_px, min_area_px=30, spur_px=8, valid_region=Non
             "n_pieces": int(ndi.label(sk, structure=_S8)[1]), "skeleton": sk}
 
 
-def grade_from_length(length_mm, thr_a_mm, thr_b_mm, damage=False, margin_mm=0.0):
-    """Thresholds have NO defaults on purpose: they come from the team/standard. Exactly on a threshold goes to
-    the lower grade (team decision). margin_mm > 0 returns "UNSURE" near a threshold (trigger rule still open)."""
-    if damage:
-        return "C"
-    if margin_mm > 0 and min(abs(length_mm - thr_a_mm), abs(length_mm - thr_b_mm)) <= margin_mm:
-        return "UNSURE"
-    return "A" if length_mm <= thr_a_mm else "B" if length_mm <= thr_b_mm else "C"
-
-
 def run_tests():
     from skimage.draw import line
     L = lambda m, **kw: crack_length_mm(m, 1.0, **kw)["length_px"]
@@ -114,9 +103,6 @@ def run_tests():
         rough[44:46, c:c + 2] = True; rough[55:57, c:c + 2] = True
     assert L(rough, spur_px=12) < L(rough, spur_px=0) and near(L(rough, spur_px=12), 199, 3), "spur pruning"
 
-    g = [grade_from_length(5, 10, 30), grade_from_length(20, 10, 30), grade_from_length(50, 10, 30),
-         grade_from_length(1, 10, 30, damage=True), grade_from_length(29, 10, 30, margin_mm=2)]
-    assert g == ["A", "B", "C", "C", "UNSURE"], g
     print("selftest: ALL PASS")
 
 

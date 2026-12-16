@@ -6,9 +6,11 @@ Each design is a deep-learning image classifier. It takes one block crop and out
 
 | Design | Model | Size | Architecture family | Built for |
 |---|---|---|---|---|
-| D1 | MobileNetV3-Large | 5.5M params | Depthwise-separable, NAS-designed | Speed on mobile CPUs |
-| D2 | EfficientNet-B0 | 5.3M params | Compound-scaled MBConv | Accuracy per parameter |
-| D3 | ResNet18 | 11.7M params | Residual blocks | Classic, simple baseline |
+| D1 | MobileNetV3-Large | 4.2M params, 224 px | Depthwise-separable, NAS-designed | Speed on mobile CPUs |
+| D2 | EfficientNet-B0, slim | 2.9M params, 160 px | Compound-scaled MBConv; stage 7 and the 1280-channel head removed | Speed and memory |
+| D3 | ResNet18, slim | 2.8M params, 224 px | Residual blocks; last stage (layer4) removed | Speed and memory |
+
+Params are with the 3-class head. D2 and D3 were slimmed to compete with D1 on inference time and memory. Each design's input size is the largest that keeps it about as fast as D1 on the rig CPU (untrained, real crops): D1 23.2 ms, D2 24.5 ms, D3 22.8 ms. The full D2/D3 at 192 px were also tried: slower (29.5 / 25.0 ms) and not consistently more accurate. See `designs.py`.
 
 All three start from ImageNet weights and are fine-tuned on our crops (transfer learning). The code is in [designs.py](designs.py).
 
@@ -24,23 +26,23 @@ Why these three:
 |---|---|---|---|---|
 | Reliability | Misclassification rate (%) | `(1 - accuracy_score) x 100` on the test set | lowest | `evaluate.py` |
 | Performance | Average inference time (s) | `time.perf_counter()` around every prediction | lowest | `evaluate.py` |
-| Efficiency | Average memory usage (%) | `psutil` `memory_percent()` after every prediction, averaged over 50 runs | lowest | `evaluate.py` |
+| Efficiency | Average memory usage (%) | `psutil` `memory_percent()` after every prediction, averaged over 20 runs | lowest | `evaluate.py` |
 | Manufacturability | Training time (s) | `time.perf_counter()` before and after training | lowest | `train.py` |
-| Sustainability | Maintainability Index | `radon` on the design's source code: `designs.py` plus its torchvision architecture file, weighted by lines of code | highest | `evaluate.py` |
+| Sustainability | Maintainability Index | `radon` on the design's source code: `designs.py` plus the part of its torchvision architecture file it uses, weighted by lines of code | highest | `evaluate.py` |
 
 Rules that keep it fair:
-- Same dataset split, epochs, image size (224), batch size, and seed for every design.
+- Same dataset split, epochs, batch size, and seed for every design. Input size is per design (`designs.IMGSZ`: D1 224, D2 160, D3 224 px).
 - Training runs in Colab on the same GPU type. The GPU name is saved with the result.
 - Downloading the ImageNet weights is not counted in training time.
 - Final inference runs on the MiniPC (the rig computer), one design per run, with other apps closed. The first 5 predictions (warm-up) and reading the image from disk are not timed.
-- Radon measures the code a future researcher would read to change a design: our `designs.py` (the same for all three) plus that model's torchvision file (`mobilenetv3.py`, `efficientnet.py` or `resnet.py`).
+- Radon measures the code a future researcher would read to change a design: our `designs.py` (the same for all three) plus the used part of that model's torchvision file (`mobilenetv3.py`, `efficientnet.py` or `resnet.py`). Used = every top-level class or function with a line that runs while the model is built and predicts once, plus the imports (`designs.source_code`).
 
 Outputs go to `evaluation/results/`:
 - `training_time.csv`
 - `evaluation.csv`
 - `confusion_<design>.csv`
 
-Each `evaluate.py --design dX` call does **50 runs**, each in a fresh process with one inspection cycle over all the images. The 50 rows share one batch ID. `tradeoff.py` averages the newest batch of each design and ignores older batches. A run takes about 10 s on 36 crops, so one design takes about 8–9 minutes. Use `--runs 1` for a quick check.
+Each `evaluate.py --design dX` call does **20 runs**, each in a fresh process with one inspection cycle over all the images. The 20 rows share one batch ID. `tradeoff.py` averages the newest batch of each design and ignores older batches. A run takes about 20 s on 36 crops, so one design takes about 7 minutes. Use `--runs 1` for a quick check.
 
 ## What can be done without the A/B/C dataset
 
@@ -110,7 +112,7 @@ Run all commands from the repo folder, with the venv active.
 ### Part C: Final evaluation
 
 9. Train in Colab:
-   - Upload `dataset/` to Google Drive at `MyDrive/cbp/dataset`.
+   - Zip the dataset (`python -c "import shutil; shutil.make_archive('dataset', 'zip', '.', 'dataset')"`) and upload `dataset.zip` to Google Drive at `MyDrive/cbp/dataset.zip`. One zip uploads much faster than thousands of files.
    - Open `evaluation/train_designs.ipynb` in Colab and pick the T4 GPU.
    - Run all cells. It trains D1, D2 and D3 with the same settings.
    - It downloads `designs_out.zip`, which holds the weights and `training_time.csv`. This is the **final** training time.
@@ -122,8 +124,8 @@ Run all commands from the repo folder, with the venv active.
     pip install -r requirements.txt -r evaluation/requirements.txt
     ```
 
-    - Unzip `designs_out.zip` in the repo folder. The weights land in `models/` and `training_time.csv` in `evaluation/results/`.
-    - Copy `dataset/test` from the laptop to `dataset/test` on the MiniPC. Only the test split is needed.
+    - Run `python download_models.py`. It fetches the 3 design weights into `models/` and the test split into `dataset/test` (GitHub Release `designs-v1`). `evaluation/results/training_time.csv` is in git.
+    - After a new training run instead: unzip `designs_out.zip` in the repo folder, copy `dataset/test` over, commit the new `training_time.csv`, and upload the 3 `.pth` files and `dataset_test.zip` (`python -c "import shutil; shutil.make_archive('dataset_test', 'zip', '.', 'dataset/test')"`) to a new Release, then change `designs-v1` in `download_models.py`.
 11. On the MiniPC, plug in the power, close other apps, and run each design. These are the **final** misclassification, inference time and memory values:
 
     ```bash
@@ -170,7 +172,7 @@ How to read the output:
 
 ## Notes for the paper
 
-- Each torchvision architecture file holds the whole model family. For example, `resnet.py` has ResNet18 through ResNet152, and `efficientnet.py` has B0–B7 and V2. Say this when you report the Maintainability Index.
+- Each torchvision architecture file holds the whole model family. For example, `resnet.py` has ResNet18 through ResNet152, and `efficientnet.py` has B0–B7 and V2. The Maintainability Index counts only the classes and functions the design runs, so the other family members do not count against it. Shared config functions (`_mobilenet_v3_conf`, `_efficientnet_conf`) are kept whole, including their branches for the other variants. Say this when you report the Maintainability Index.
 - All three designs use identical augmentation (random resized crop and flips), optimizer (Adam, lr 0.001), epochs, image size and batch size.
 - `confusion_<design>.csv` shows which grades get mixed up. Panels usually ask for it.
 - Report the hardware with the results:
