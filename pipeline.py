@@ -308,8 +308,8 @@ def main():
     ap.add_argument("--weights", default="models/best.pt", help="YOLO block detector")
     ap.add_argument("--ckpt", default="models/unet_efficientnet-b0_best.pth", help="crack U-Net checkpoint")
     ap.add_argument("--backbone", default="efficientnet-b0")
-    ap.add_argument("--design", default="d1", choices=("d1", "d2", "d3", "a0", "a1", "a2", "none"),
-                    help="grade classifier (evaluation/designs.py); d1 = MSA-MobileNet (Proposed Design); a0 = plain MobileNetV3; none = no grading")
+    ap.add_argument("--design", default="d1", choices=("d1", "d2", "d3", "d1_base", "d2_base", "d3_base", "none"),
+                    help="grade classifier (evaluation/designs.py); d1 MSA-MobileNet, d2 CA-EfficientNet, d3 FPN-ResNet, dX_base = Base Models; none = no grading")
     ap.add_argument("--calib", default="calib.json")
     ap.add_argument("--scale_ref", type=float, help="ArUco marker black-square side in mm (measured)")
     ap.add_argument("--nominal", help="L,W,H mm (from the standard)")

@@ -1,26 +1,32 @@
 """
-designs.py - the 3 designs compared in the trade-off: ImageNet-pretrained classifiers, block crop -> grade A/B/C.
+designs.py - the 3 Design Alternatives compared in the trade-off, each the researchers' own (docs/adr/0002):
+an ImageNet-pretrained Base Model + a crack-specific modification, block crop -> Type A/B/C.
 All three use this same training and prediction code, so only the architecture differs.
 
-    D1 MSA-MobileNet (Proposed) 4.3M params  224 px  MobileNetV3-Large + Crack Spatial Attention + Multi-Scale Fusion Head
-    D2 EfficientNet-B0, slim    2.9M params  160 px  stage 7 + 1280-ch head removed, smaller input
-    D3 ResNet18, slim           2.8M params  224 px  last residual stage (layer4) removed
-    (params with the 3-class head)
+    D1 MSA-MobileNet    4.26M params  224 px  MobileNetV3-Large + Crack Spatial Attention + Multi-Scale Fusion Head
+    D2 CA-EfficientNet  2.9M params   160 px  slim EfficientNet-B0 + Coordinate Attention
+    D3 FPN-ResNet       2.8M params   224 px  slim ResNet18 + Feature Pyramid Head
+    (params with the 3-class head; exact counts: python evaluation/ablation.py --selftest)
 
-D1 is the Proposed Design (docs/adr/0001). The 1/3 crack rule needs fine detail (is there a thin crack?) and global
-extent (how long is it against the block?). Plain MobileNetV3 classifies only from its last 7x7 map, where thin cracks
-are mostly gone, so MSA-MobileNet adds two things at the 28x28 stage (features[:TAP]):
-    Crack Spatial Attention  re-weights each location of the 28x28 map before it goes deeper (SpatialAttention)
-    Multi-Scale Fusion Head  classifies from [late 960-ch mean, early 40-ch max] instead of the late features only
-Both start as the identity of the pretrained model (zero-initialised), so epoch 0 = plain MobileNetV3.
+Why each modification (the 1/3 crack rule: is there a crack, and how long is it against the block side?):
+    D1  Plain MobileNetV3 classifies only from its last 7x7 map, where thin cracks are mostly gone. At the 28x28 stage
+        (features[:TAP]) Crack Spatial Attention re-weights each location before it goes deeper, and the Multi-Scale
+        Fusion Head classifies from [late 960-ch mean, early 40-ch max].
+    D2  Coordinate Attention (Hou et al., 2021) after the 20x20 x 40-ch stage weights rows and columns separately, so
+        the network keeps where along the block's length and width a crack runs, which ordinary pooling throws away.
+    D3  The Feature Pyramid Head (Lin et al., 2017) sends layer3's context back down to layer2 (28x28) and layer1
+        (56x56) and classifies from [layer3 mean, P2 max, P1 max]: crack vs texture is decided with deep context but
+        located at fine resolution.
+Every modification is zero-initialised, so each design starts as exactly its Base Model (ablation.py --selftest).
 
-Ablation (A0 + A1 + A2 + D1) shows what each part adds; plain MobileNetV3 is A0 and is not in the trade-off:
-    A0 MobileNetV3-Large (Base Model)   A1 attention only   A2 fusion only   D1 both
-
-D2 and D3 were slimmed to compete with D1 on inference time and memory: memory differences between the designs are
-mostly model size, inference time is depth x input size. Input sizes were picked on CPU (untrained, real crops) as
-the largest that keeps the design about as fast as D1: D1 224 px 23.2 ms, D2 160 px 24.5 ms, D3 224 px 22.8 ms.
-The full D2/D3 at 192 px were also tried: slower (29.5 / 25.0 ms) and not consistently more accurate.
+Base Models (slim D2/D3 so all three run at about the same speed: memory is mostly model size, inference time is
+depth x input size; input sizes picked on CPU as the largest that keeps each about as fast as D1: D1 224 px 23.2 ms,
+D2 160 px 24.5 ms, D3 224 px 22.8 ms; full D2/D3 at 192 px were slower, 29.5 / 25.0 ms, and not more accurate):
+    d1_base  MobileNetV3-Large
+    d2_base  EfficientNet-B0, stage 7 and the 1280-ch head conv removed
+    d3_base  ResNet18, last residual stage (layer4) removed
+Ablation rows (ablation.py): d1_base, d1_att, d1_fuse, d1 | d2_base, d2 | d3_base, d3. Base Models are not in the
+trade-off.
 
     train("d1", "dataset", epochs=30, out="models")   # dataset/{train,val}/{A,B,C}/*.png, input size IMGSZ["d1"]
     train("d1", "rig_split", epochs=30, out="models_rig", lr=1e-4, init="models/d1_msa_mobilenet.pth")  # fine-tune
@@ -37,51 +43,62 @@ import cv2
 import torch
 import torchvision.models
 from torch import nn
+from torch.nn import functional as F
 from torchvision import datasets, models, transforms
 
-DESIGNS = dict(d1="msa_mobilenet", d2="efficientnet_b0", d3="resnet18")                  # the trade-off
-ABLATION = dict(a0="mobilenet_v3_large", a1="msa_attention_only", a2="msa_fusion_only")    # + d1 = both
+DESIGNS = dict(d1="msa_mobilenet", d2="ca_efficientnet", d3="fpn_resnet")                 # the trade-off
+ABLATION = dict(d1_base="mobilenet_v3_large", d1_att="msa_attention_only", d1_fuse="msa_fusion_only",
+                d2_base="efficientnet_b0_slim", d3_base="resnet18_slim")
 ALL = {**DESIGNS, **ABLATION}
-MSA = dict(d1=(True, True), a1=(True, False), a2=(False, True))   # (attention, fusion)
-TAP = 7   # features[:7] of MobileNetV3-Large = 28x28 x 40 ch at 224 px; other Variants (ADR 0001): change this only
-SOURCE = dict(d1="mobilenetv3.py", d2="efficientnet.py", d3="resnet.py", a0="mobilenetv3.py", a1="mobilenetv3.py",
-              a2="mobilenetv3.py")                                           # in torchvision/models/
-IMGSZ = dict(d1=224, d2=160, d3=224, a0=224, a1=224, a2=224)                 # input px per design (see top)
+BASE = dict(d1="mobilenet_v3_large", d2="efficientnet_b0", d3="resnet18")   # torchvision constructor per design family
+TAP = 7      # D1: features[:7] of MobileNetV3-Large = 28x28 x 40 ch at 224 px   } a Variant (ADR 0001/0002)
+CA_AT = 4    # D2: Coordinate Attention before features[4] = after 20x20 x 40 ch } changes only these
+FPN_WIDTH = 64
+SOURCE = {d: dict(d1="mobilenetv3.py", d2="efficientnet.py", d3="resnet.py")[d[:2]] for d in ALL}  # torchvision/models/
+IMGSZ = {d: dict(d1=224, d2=160, d3=224)[d[:2]] for d in ALL}               # input px per design (see top)
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]                   # ImageNet
 GRAY = transforms.Grayscale(3)   # CICS is grayscale, rig crops are colour: every design sees gray in train and predict
 
 
+def widen(fc, extra):
+    """fc with `extra` more inputs at zero weight: same output as fc until training moves them."""
+    new = nn.Linear(fc.in_features + extra, fc.out_features)
+    with torch.no_grad():
+        new.weight.zero_()
+        new.weight[:, :fc.in_features] = fc.weight
+        new.bias.copy_(fc.bias)
+    return new
+
+
+def zero_conv(c_in, c_out, k=1):
+    conv = nn.Conv2d(c_in, c_out, k, padding=k // 2)
+    nn.init.zeros_(conv.weight)
+    nn.init.zeros_(conv.bias)
+    return conv
+
+
 class SpatialAttention(nn.Module):
-    """Crack Spatial Attention: a 7x7 conv scores each location from the channel mean and max (CBAM spatial branch),
-    output = x * 2 sigmoid(score). Zero-initialised: score 0 -> x * 1, so training starts from the pretrained model."""
+    """D1 Crack Spatial Attention: a 7x7 conv scores each location from the channel mean and max (CBAM spatial
+    branch), output = x * 2 sigmoid(score). Zero conv: score 0 -> x * 1."""
 
     def __init__(self):
         super().__init__()
-        self.conv = nn.Conv2d(2, 1, 7, padding=3)
-        nn.init.zeros_(self.conv.weight)
-        nn.init.zeros_(self.conv.bias)
+        self.conv = zero_conv(2, 1, 7)
 
     def forward(self, x):
         return x * 2 * torch.sigmoid(self.conv(torch.cat([x.mean(1, keepdim=True), x.amax(1, keepdim=True)], 1)))
 
 
 class MSAMobileNet(nn.Module):
-    """MobileNetV3-Large split at TAP: early (fine) -> [attention] -> late (global) -> head, [+ early max features]."""
+    """D1: MobileNetV3-Large split at TAP: early (fine) -> [attention] -> late (global) -> head [+ early max]."""
 
-    def __init__(self, base, n_classes, attention=True, fusion=True, tap=TAP):
+    def __init__(self, base, attention=True, fusion=True, tap=TAP):
         super().__init__()
         self.early, self.late = base.features[:tap], base.features[tap:]
         self.attention = SpatialAttention() if attention else nn.Identity()
-        self.fusion, head = fusion, base.classifier
-        if fusion:   # widen the first head layer; early inputs get zero weights, so it starts as the pretrained head
-            old, extra = head[0], base.features[tap - 1].out_channels
-            head[0] = nn.Linear(old.in_features + extra, old.out_features)
-            with torch.no_grad():
-                head[0].weight.zero_()
-                head[0].weight[:, :old.in_features] = old.weight
-                head[0].bias.copy_(old.bias)
-        head[-1] = nn.Linear(head[-1].in_features, n_classes)
-        self.classifier = head
+        self.fusion, self.classifier = fusion, base.classifier
+        if fusion:
+            self.classifier[0] = widen(self.classifier[0], base.features[tap - 1].out_channels)
 
     def forward(self, x):
         e = self.attention(self.early(x))
@@ -91,20 +108,72 @@ class MSAMobileNet(nn.Module):
         return self.classifier(f)
 
 
-def build(design, n_classes=3, pretrained=True):
-    if design in MSA:
-        base = models.mobilenet_v3_large(weights="DEFAULT" if pretrained else None)
-        return MSAMobileNet(base, n_classes, *MSA[design])
-    model = getattr(models, ALL[design])(weights="DEFAULT" if pretrained else None)
-    if design == "d2":         # slim: drop stage 7 and the 1280-channel head conv, stage 6 gives 192 channels
+class CoordinateAttention(nn.Module):
+    """D2 Coordinate Attention (Hou et al., 2021): pool along width -> one value per row, along height -> one per
+    column; a shared 1x1 conv mixes them, then x * 2 sigmoid(row weights) * 2 sigmoid(column weights).
+    Zero convs on the two outputs: both factors start at 1."""
+
+    def __init__(self, c, reduction=8):
+        super().__init__()
+        mid = max(8, c // reduction)
+        self.mix = nn.Sequential(nn.Conv2d(c, mid, 1), nn.BatchNorm2d(mid), nn.SiLU())
+        self.rows, self.cols = zero_conv(mid, c), zero_conv(mid, c)
+
+    def forward(self, x):
+        h, w = x.shape[2:]
+        y = self.mix(torch.cat([x.mean(3, keepdim=True), x.mean(2, keepdim=True).transpose(2, 3)], 2))
+        yr, yc = y.split([h, w], 2)
+        return x * 2 * torch.sigmoid(self.rows(yr)) * 2 * torch.sigmoid(self.cols(yc.transpose(2, 3)))
+
+
+def ca_efficientnet(base, at=CA_AT):
+    """D2: slim EfficientNet-B0 with Coordinate Attention inserted before features[at]."""
+    f = base.features
+    base.features = nn.Sequential(*f[:at], CoordinateAttention(f[at - 1][-1].out_channels), *f[at:])
+    return base
+
+
+class FPNResNet(nn.Module):
+    """D3: slim ResNet18 + Feature Pyramid Head. P3 = lat(layer3); P2 = lat(layer2) + up(P3); P1 = lat(layer1) +
+    up(P2) (top-down, Lin et al., 2017); classify from [layer3 mean, P2 max, P1 max]."""
+
+    def __init__(self, base, width=FPN_WIDTH):
+        super().__init__()
+        self.stem = nn.Sequential(base.conv1, base.bn1, base.relu, base.maxpool)
+        self.layer1, self.layer2, self.layer3 = base.layer1, base.layer2, base.layer3
+        self.lat1, self.lat2, self.lat3 = nn.Conv2d(64, width, 1), nn.Conv2d(128, width, 1), nn.Conv2d(256, width, 1)
+        self.fc = widen(base.fc, 2 * width)
+
+    def forward(self, x):
+        c1 = self.layer1(self.stem(x))
+        c2 = self.layer2(c1)
+        c3 = self.layer3(c2)
+        p2 = self.lat2(c2) + F.interpolate(self.lat3(c3), size=c2.shape[2:])
+        p1 = self.lat1(c1) + F.interpolate(p2, size=c1.shape[2:])
+        return self.fc(torch.cat([c3.mean((2, 3)), p2.amax((2, 3)), p1.amax((2, 3))], 1))
+
+
+MODIFY = dict(d1=MSAMobileNet, d1_att=lambda b: MSAMobileNet(b, fusion=False),
+              d1_fuse=lambda b: MSAMobileNet(b, attention=False), d2=ca_efficientnet, d3=FPNResNet)
+
+
+def build_base(family, n_classes=3, pretrained=True):
+    """The Base Model of design family d1/d2/d3, with an n_classes head."""
+    model = getattr(models, BASE[family])(weights="DEFAULT" if pretrained else None)
+    if family == "d2":         # slim: drop stage 7 and the 1280-channel head conv, stage 6 gives 192 channels
         model.features = model.features[:7]
         model.classifier[-1] = nn.Linear(192, n_classes)
-    elif design == "d3":       # slim: drop the last residual stage, layer3 gives 256 channels
+    elif family == "d3":       # slim: drop the last residual stage, layer3 gives 256 channels
         model.layer4 = nn.Identity()
         model.fc = nn.Linear(256, n_classes)
-    else:                      # a0, plain MobileNetV3 (Base Model): last layer of the classifier
+    else:                      # MobileNetV3-Large: last layer of the classifier
         model.classifier[-1] = nn.Linear(model.classifier[-1].in_features, n_classes)
     return model
+
+
+def build(design, n_classes=3, pretrained=True):
+    base = build_base(design[:2], n_classes, pretrained)
+    return MODIFY[design](base) if design in MODIFY else base
 
 
 def weights_path(design, out="models"):

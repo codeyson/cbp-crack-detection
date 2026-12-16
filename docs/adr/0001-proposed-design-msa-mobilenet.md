@@ -1,3 +1,7 @@
+---
+status: superseded in part by ADR-0002 (all three designs are now the researchers' own; the trade-off picks the Selected Design)
+---
+
 # Proposed Design is MSA-MobileNet, chosen before the trade-off and gated by an Ablation
 
 The study needs a classifier the researchers designed, not only off-the-shelf models. We name the Proposed Design before the trade-off: MSA-MobileNet, which is MobileNetV3-Large plus Crack Spatial Attention on an early high-resolution stage and a Multi-Scale Fusion Head. It takes slot D1 in the 3-design trade-off against D2 (slim EfficientNet-B0) and D3 (slim ResNet18). The two additions map onto the 1/3 crack rule: fine detail shows that a thin crack exists, and global features show how far it extends. Plain MobileNetV3's weakest point is exactly that call: 14 of 81 Type C test crops were predicted as B.

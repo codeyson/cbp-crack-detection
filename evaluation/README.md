@@ -6,31 +6,47 @@ Each design is a deep-learning image classifier. It takes one block crop and out
 
 | Design | Model | Size | Architecture family | Built for |
 |---|---|---|---|---|
-| D1 | **MSA-MobileNet** (Proposed Design) | 4.26M params, 224 px | MobileNetV3-Large + Crack Spatial Attention + Multi-Scale Fusion Head | Thin cracks and crack extent (the 1/3 rule) at MobileNet speed |
-| D2 | EfficientNet-B0, slim | 2.9M params, 160 px | Compound-scaled MBConv; stage 7 and the 1280-channel head removed | Speed and memory |
-| D3 | ResNet18, slim | 2.8M params, 224 px | Residual blocks; last stage (layer4) removed | Speed and memory |
+| D1 | **MSA-MobileNet** | 4.26M params, 224 px | MobileNetV3-Large + Crack Spatial Attention + Multi-Scale Fusion Head | Thin cracks and crack extent (the 1/3 rule) at MobileNet speed |
+| D2 | **CA-EfficientNet** | 2.88M params, 160 px | Slim EfficientNet-B0 (stage 7 and the 1280-channel head removed) + Coordinate Attention | Crack position along the block's length and width |
+| D3 | **FPN-ResNet** | 2.81M params, 224 px | Slim ResNet18 (layer4 removed) + Feature Pyramid Head | Fine-resolution cracks judged with deep context |
 
-Params are with the 3-class head. D2 and D3 were slimmed to compete with D1 on inference time and memory. Each design's input size is the largest that keeps it about as fast as D1 on the rig CPU (untrained, real crops): D1 23.2 ms, D2 24.5 ms, D3 22.8 ms. The full D2/D3 at 192 px were also tried: slower (29.5 / 25.0 ms) and not consistently more accurate. See `designs.py`.
+Params are with the 3-class head. The D2 and D3 Base Models were slimmed to compete with D1 on inference time and memory. Each design's input size is the largest that keeps it about as fast as D1 on the rig CPU (untrained, real crops): D1 23.2 ms, D2 24.5 ms, D3 22.8 ms. The full D2/D3 at 192 px were also tried: slower (29.5 / 25.0 ms) and not consistently more accurate. See `designs.py`.
 
 All three start from ImageNet weights and are fine-tuned on our crops (transfer learning). The code is in [designs.py](designs.py).
 
-## D1, the Proposed Design: MSA-MobileNet
+## Our modifications
 
-D1 is our own design ([ADR 0001](../docs/adr/0001-proposed-design-msa-mobilenet.md), terms in [CONTEXT.md](../CONTEXT.md)). The 1/3 crack rule needs two things: fine detail, to see whether a thin crack exists, and global extent, to see how long it is against the block. Plain MobileNetV3 classifies only from its last 7x7 feature map, where thin cracks are mostly gone. Most of its test errors were Type C predicted as B: 14 of 81 C crops. MSA-MobileNet splits MobileNetV3-Large at the 28x28 x 40-channel stage (`features[:7]`) and adds two parts:
+All three Design Alternatives are our own designs ([ADR 0002](../docs/adr/0002-three-own-designs.md), terms in [CONTEXT.md](../CONTEXT.md)). Each one is a pretrained Base Model plus a crack-specific modification. The trade-off picks the **Selected Design**. D1 is the hypothesized Selected Design, but the result is whatever the trade-off says.
 
-- **Crack Spatial Attention.** A 7x7 conv over the channel mean and max scores every location of the 28x28 map, and the map is multiplied by `2·sigmoid(score)` before it goes deeper. This is the CBAM spatial branch. It lets crack pixels through and damps surface texture and dust.
-- **Multi-Scale Fusion Head.** The classifier reads `[late 960-ch average, early 40-ch max]` instead of the late features only. It uses max rather than mean because a thin crack covers few pixels and a mean would dilute it.
+Every modification serves the 1/3 crack rule, which needs fine detail (is there a thin crack?) and extent (how long is it against the block side?). The Base Models lose thin cracks in their last, coarse feature maps. Most plain-MobileNetV3 test errors were Type C predicted as B: 14 of 81 C crops.
 
-Both parts are zero-initialised, so at epoch 0 MSA-MobileNet gives exactly the pretrained MobileNetV3's output (checked by `ablation.py --selftest`). They add 0.05M parameters and no measurable CPU time.
+- **D1 MSA-MobileNet.** The model is split at the 28x28 x 40-channel stage (`designs.TAP`).
+  - *Crack Spatial Attention* (CBAM spatial branch): a 7x7 conv over the channel mean and max multiplies every location by `2·sigmoid(score)` before it goes deeper.
+  - *Multi-Scale Fusion Head*: the classifier reads `[late 960-ch average, early 40-ch max]`. It uses max because a thin crack covers few pixels and a mean would dilute it.
+- **D2 CA-EfficientNet.** *Coordinate Attention* (Hou et al., 2021) goes after the 20x20 x 40-channel stage (`designs.CA_AT`). It pools each row and each column separately and weights features by `2·sigmoid(row) · 2·sigmoid(column)`. The network keeps *where* along the block's length and width a crack runs, which ordinary pooling throws away.
+- **D3 FPN-ResNet.** The *Feature Pyramid Head* (Lin et al., 2017) works top-down:
+  - P2 = 1x1(layer2) + upsample(1x1(layer3)), and P1 = 1x1(layer1) + upsample(P2);
+  - the classifier reads `[layer3 average, P2 max, P1 max]`.
+
+  Crack versus texture is decided with deep context, but located at 56x56 and 28x28 resolution.
+
+Every modification is zero-initialised, so at epoch 0 each design gives exactly its Base Model's output (checked by `ablation.py --selftest`). On CPU each modified design is at most 1.08× slower than its own base.
 
 ### Ablation and Acceptance Gate
 
-`ablation.py` trains 4 models with 3 seeds (0, 1, 2) through both stages, CICS then rig fine-tune: A0 plain MobileNetV3 (Base Model), A1 attention only, A2 fusion only, and D1 with both. It reports mean ± SD for misclassification, Type C recall and inference time. D1 is kept only if, on the CICS test set, its mean misclassification is no worse than A0 and its inference time is at most 1.2 × A0. If it fails, up to 3 Variants are tried (`designs.TAP`), picked on validation accuracy, never test, and all are reported. Ablation results stay in `results/ablation/` and never enter the trade-off.
+`ablation.py` trains every design and its Base Model with 3 seeds (0, 1, 2) through both stages, CICS then rig fine-tune. Rows:
+
+- D1: `d1_base`, `d1_att` (attention only), `d1_fuse` (fusion only), `d1`
+- D2: `d2_base`, `d2`
+- D3: `d3_base`, `d3`
+
+It reports mean ± SD for misclassification, Type C recall and inference time. A design is kept only if, on the CICS test set, its mean misclassification is no worse than its own Base Model's and its inference time is at most 1.2× its base. If a design fails, up to 3 Variants are tried (`designs.TAP`, `CA_AT`, `FPN_WIDTH`). The Variant is picked on validation accuracy, never test, and all are reported. Every design gets the same budget. Ablation results stay in `results/ablation/` and never enter the trade-off.
 
 ```bash
-python evaluation/ablation.py train --cics dataset --rig rig_split      # Colab GPU (train_designs.ipynb)
+python evaluation/ablation.py train --cics dataset --rig rig_split --designs d1      # Colab GPU, ~2.5 h
+python evaluation/ablation.py train --cics dataset --rig rig_split --designs d2 d3   # Colab GPU, ~2.5 h
 python evaluation/ablation.py evaluate --cics dataset --rig rig_split   # rig laptop: inference time on the rig CPU
-python evaluation/ablation.py summary                                   # results/ablation/summary.csv + gate verdict
+python evaluation/ablation.py summary                                   # results/ablation/summary.csv + gate per design
 ```
 
 Why these three:
@@ -146,7 +162,7 @@ Types follow the revised criteria: **A** no visible crack, **B** longest crack �
    python evaluation/train.py --design d1 --data rig_split --init models/d1_msa_mobilenet.pth --out models_rig --lr 1e-4
    ```
 
-   Repeat for `d2` (`models/d2_efficientnet_b0.pth`) and `d3` (`models/d3_resnet18.pth`). Fine-tune time goes to `results/finetune/training_time.csv`. Evaluate on the rig test set in step 11 with `--data rig_split --weights models_rig/<file>.pth`.
+   Repeat for `d2` (`models/d2_ca_efficientnet.pth`) and `d3` (`models/d3_fpn_resnet.pth`). Fine-tune time goes to `results/finetune/training_time.csv`. Evaluate on the rig test set in step 11 with `--data rig_split --weights models_rig/<file>.pth`.
 9. Stage 1 train in Colab:
    - Zip `dataset_rule` as `dataset/...` (the notebook expects that folder name) and upload `dataset.zip` to Google Drive at `MyDrive/cbp/dataset.zip`. One zip uploads much faster than thousands of files:
 

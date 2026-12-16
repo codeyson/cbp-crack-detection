@@ -1,17 +1,21 @@
 """
-ablation.py - the Ablation of the Proposed Design (docs/adr/0001): what each part of MSA-MobileNet adds.
+ablation.py - the Ablation of each Design Alternative against its own Base Model (docs/adr/0002).
 
-    A0 MobileNetV3-Large (Base Model)   A1 + Crack Spatial Attention   A2 + Multi-Scale Fusion Head   D1 both
+    D1  d1_base MobileNetV3-Large   d1_att + Crack Spatial Attention   d1_fuse + Multi-Scale Fusion Head   d1 both
+    D2  d2_base slim EfficientNet-B0                                    d2 + Coordinate Attention
+    D3  d3_base slim ResNet18                                           d3 + Feature Pyramid Head
     3 seeds each (0, 1, 2), both training stages (CICS, then fine-tune on rig crops), same settings as train.py.
 
-Colab (GPU), about 12 runs x (CICS + rig) training:
-    python evaluation/ablation.py train --cics dataset --rig rig_split
+Colab (GPU), 8 rows x 3 seeds x (CICS + rig), about 5 h on a T4. Split it over sessions with --designs:
+    python evaluation/ablation.py train --cics dataset --rig rig_split --designs d1
+    python evaluation/ablation.py train --cics dataset --rig rig_split --designs d2 d3
 Rig laptop (inference time must be measured on the rig CPU), copy models_ablation*/ over first:
     python evaluation/ablation.py evaluate --cics dataset --rig rig_split
     python evaluation/ablation.py summary          # -> results/ablation/summary.csv + Acceptance Gate verdict
     python evaluation/ablation.py --selftest
 
-Acceptance Gate (on the CICS test set, means over seeds): D1 misclassification <= A0, D1 inference time <= 1.2 x A0.
+Acceptance Gate per design (CICS test set, means over seeds): dX misclassification <= dX_base, inference time
+<= 1.2 x dX_base.
 Rig-test results are reported, never gated (too few crops). Results stay in results/ablation/, out of the trade-off.
 """
 import argparse
@@ -24,7 +28,8 @@ import sys
 import designs
 from train import HERE
 
-ROWS, SEEDS, MAX_SLOWDOWN = ["a0", "a1", "a2", "d1"], [0, 1, 2], 1.2
+ROWS = ["d1_base", "d1_att", "d1_fuse", "d1", "d2_base", "d2", "d3_base", "d3"]
+SEEDS, MAX_SLOWDOWN = [0, 1, 2], 1.2
 OUT = os.path.join(HERE, "results", "ablation")
 
 
@@ -36,20 +41,24 @@ def results_dir(stage, seed, root=OUT):
     return os.path.join(root, stage, f"seed{seed}")
 
 
-def train_all(cics, rig, epochs=30):
+def rows(families):
+    return [d for d in ROWS if d[:2] in families]
+
+
+def train_all(cics, rig, epochs=30, families=designs.DESIGNS):
     import train
     for seed in SEEDS:
-        for d in ROWS:
+        for d in rows(families):
             first = train.run(d, cics, epochs, out=models_dir("cics", seed), results=results_dir("cics", seed), seed=seed)
             train.run(d, rig, epochs, out=models_dir("rig", seed), results=results_dir("rig", seed), seed=seed,
                       init=first["weights"], lr=1e-4)
 
 
-def evaluate_all(cics, rig):
+def evaluate_all(cics, rig, families=designs.DESIGNS):
     """One fresh process per model and test set (as evaluate.py --runs 1), so memory is per model."""
     for stage, data in (("cics", cics), ("rig", rig)):
         for seed in SEEDS:
-            for d in ROWS:
+            for d in rows(families):
                 subprocess.run([sys.executable, os.path.join(HERE, "evaluate.py"), "--design", d, "--data", data,
                                 "--runs", "1", "--weights", designs.weights_path(d, models_dir(stage, seed)),
                                 "--results", results_dir(stage, seed)], check=True)
@@ -85,13 +94,13 @@ def measure(root=OUT):
     return out
 
 
-def gate(cics):
-    """Acceptance Gate on the CICS means: (passed, reason)."""
-    mean = {d: {k: statistics.mean(v) for k, v in cics[d].items() if v} for d in ("a0", "d1")}
-    mis_ok = mean["d1"]["misclassification_pct"] <= mean["a0"]["misclassification_pct"]
-    slow = mean["d1"]["inference_mean_s"] / mean["a0"]["inference_mean_s"]
-    reason = (f"misclassification {mean['d1']['misclassification_pct']:.2f}% vs base "
-              f"{mean['a0']['misclassification_pct']:.2f}% ({'ok' if mis_ok else 'WORSE'}), "
+def gate(cics, design):
+    """Acceptance Gate of a design against its own Base Model, on the CICS means: (passed, reason)."""
+    mod, base = ({k: statistics.mean(v) for k, v in cics[d].items() if v} for d in (design, design + "_base"))
+    mis_ok = mod["misclassification_pct"] <= base["misclassification_pct"]
+    slow = mod["inference_mean_s"] / base["inference_mean_s"]
+    reason = (f"misclassification {mod['misclassification_pct']:.2f}% vs base "
+              f"{base['misclassification_pct']:.2f}% ({'ok' if mis_ok else 'WORSE'}), "
               f"inference x{slow:.2f} ({'ok' if slow <= MAX_SLOWDOWN else 'TOO SLOW'}, limit x{MAX_SLOWDOWN})")
     return mis_ok and slow <= MAX_SLOWDOWN, reason
 
@@ -114,9 +123,12 @@ def summary(root=OUT):
         w.writerows(lines)
     for r in lines:
         print("  ".join(f"{k}={v}" for k, v in r.items()))
-    passed, reason = gate(m["cics"])
-    print(f"Acceptance Gate: {'PASS' if passed else 'FAIL'}: {reason}")
-    return passed, lines
+    verdicts = {}
+    for d in designs.DESIGNS:
+        if d in m.get("cics", {}) and d + "_base" in m["cics"]:
+            verdicts[d], reason = gate(m["cics"], d)
+            print(f"{d} Acceptance Gate: {'PASS' if verdicts[d] else 'FAIL'}: {reason}")
+    return verdicts, lines
 
 
 def selftest():
@@ -127,26 +139,29 @@ def selftest():
         os.makedirs(res)
         with open(os.path.join(res, "evaluation.csv"), "w", newline="") as f:
             f.write("design,misclassification_pct,inference_mean_s\n"
-                    "a0,9,9\n"                                   # older row: ignored
-                    f"a0,2.0,0.025\nd1,{1.5 + seed * 0.1},0.029\n")
-        for d, c in (("a0", "0,14,67"), ("d1", "0,5,76")):
+                    "d1_base,9,9\n"                              # older row: ignored
+                    f"d1_base,2.0,0.025\nd1,{1.5 + seed * 0.1},0.029\n")
+        for d, c in (("d1_base", "0,14,67"), ("d1", "0,5,76")):
             with open(os.path.join(res, f"confusion_{d}.csv"), "w") as f:
                 f.write(f"true \\ pred,A,B,C\nA,399,2,0\nB,2,387,0\nC,{c}\n")
     m = measure(root)
-    assert m["cics"]["a0"]["misclassification_pct"] == [2.0] * 3
+    base = m["cics"]["d1_base"]
+    assert base["misclassification_pct"] == [2.0] * 3
     assert abs(m["cics"]["d1"]["c_recall_pct"][0] - 100 * 76 / 81) < 1e-9
-    passed, lines = summary(root)
-    assert passed and len(lines) == 2                              # 1.6% <= 2.0%, x1.16 <= x1.2
-    assert not gate({"a0": m["cics"]["a0"], "d1": dict(m["cics"]["d1"], inference_mean_s=[0.031])})[0]   # x1.24
-    assert not gate({"a0": m["cics"]["a0"], "d1": dict(m["cics"]["d1"], misclassification_pct=[2.1])})[0]
-    import copy                                                    # zero-init: MSA starts as the plain model
+    verdicts, lines = summary(root)
+    assert verdicts == {"d1": True} and len(lines) == 2           # 1.6% <= 2.0%, x1.16 <= x1.2
+    assert not gate({"d1_base": base, "d1": dict(m["cics"]["d1"], inference_mean_s=[0.031])}, "d1")[0]   # x1.24
+    assert not gate({"d1_base": base, "d1": dict(m["cics"]["d1"], misclassification_pct=[2.1])}, "d1")[0]
+    import copy                                                    # zero-init: every design starts as its base
     import torch
-    tv = designs.models.mobilenet_v3_large().eval()
-    msa = designs.MSAMobileNet(copy.deepcopy(tv), 3).eval()
-    tv.classifier[-1] = msa.classifier[-1]
-    with torch.no_grad():
-        x = torch.randn(2, 3, 224, 224)
-        assert torch.allclose(tv(x), msa(x), atol=1e-4), "MSA-MobileNet at init must equal plain MobileNetV3"
+    for d in designs.MODIFY:
+        torch.manual_seed(0)
+        base = designs.build_base(d[:2], pretrained=False).eval()
+        mod = designs.MODIFY[d](copy.deepcopy(base)).eval()
+        with torch.no_grad():
+            x = torch.randn(2, 3, designs.IMGSZ[d], designs.IMGSZ[d])
+            assert torch.allclose(base(x), mod(x), atol=1e-4), f"{d} at init must equal {d[:2]}_base"
+        print(f"{d}: equals its Base Model at init, {sum(p.numel() for p in mod.parameters()) / 1e6:.3f}M params")
     print("selftest: ALL PASS")
 
 
@@ -156,14 +171,16 @@ if __name__ == "__main__":
     ap.add_argument("--cics", default="dataset", help="CICS split: train/val/test/{A,B,C}/")
     ap.add_argument("--rig", default="rig_split", help="rig-crop split: train/val/test/{A,B,C}/")
     ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--designs", nargs="+", choices=designs.DESIGNS, default=list(designs.DESIGNS),
+                    help="train/evaluate only these design families (split the Colab time)")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         selftest()
     elif a.step == "train":
-        train_all(a.cics, a.rig, a.epochs)
+        train_all(a.cics, a.rig, a.epochs, a.designs)
     elif a.step == "evaluate":
-        evaluate_all(a.cics, a.rig)
+        evaluate_all(a.cics, a.rig, a.designs)
     elif a.step == "summary":
         summary()
     else:

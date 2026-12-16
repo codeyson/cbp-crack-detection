@@ -14,9 +14,9 @@ REPO = "https://github.com/codeyson/cbp-crack-detection/releases/download"
 FILES = [("models-v1", "best.pt"),                          # block detector (default)
          ("models-v1", "unet_efficientnet-b0_best.pth"),    # crack U-Net
          ("models-v1", "height_detection.pt"),              # side-camera height detector
-         ("designs-v1", "d1_mobilenet_v3_large.pth", "a0_mobilenet_v3_large.pth"),  # plain MobileNetV3 = Ablation A0
-         ("designs-v1", "d2_efficientnet_b0.pth"),   # evaluation designs (evaluation/README.md); D1 not released yet
-         ("designs-v1", "d3_resnet18.pth")]
+         ("designs-v1", "d1_mobilenet_v3_large.pth", "d1_base_mobilenet_v3_large.pth"),   # Base Models of the 3 designs
+         ("designs-v1", "d2_efficientnet_b0.pth", "d2_base_efficientnet_b0_slim.pth"),  # (Ablation, evaluation/README.md);
+         ("designs-v1", "d3_resnet18.pth", "d3_base_resnet18_slim.pth")]                # D1-D3 not released yet
 TEST = ("designs-v1", "dataset_test.zip")                   # -> dataset/test/{A,B,C}/, for evaluation/evaluate.py
 
 

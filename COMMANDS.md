@@ -19,8 +19,8 @@ On macOS/Linux activate with `source venv/bin/activate`. `download_models.py` pu
 - `models/best.pt`: block detector, the default everywhere
 - `models/unet_efficientnet-b0_best.pth`: crack model
 - `models/height_detection.pt`: side-camera height detector
-- `models/d1_msa_mobilenet.pth`, `d2_efficientnet_b0.pth`, `d3_resnet18.pth`: the 3 evaluation designs (D1 = MSA-MobileNet, the Proposed Design; train it with `evaluation/train.py --design d1`)
-- `models/a0_mobilenet_v3_large.pth`: plain MobileNetV3, the Ablation's Base Model (`--design a0`)
+- `models/d1_msa_mobilenet.pth`, `d2_ca_efficientnet.pth`, `d3_fpn_resnet.pth`: the 3 Design Alternatives (MSA-MobileNet, CA-EfficientNet, FPN-ResNet); not released yet, train them with `evaluation/train.py --design d1|d2|d3`
+- `models/d1_base_mobilenet_v3_large.pth`, `d2_base_efficientnet_b0_slim.pth`, `d3_base_resnet18_slim.pth`: their Base Models, for the Ablation (`--design d1_base|d2_base|d3_base`)
 - `dataset/test/`: the frozen evaluation test set (871 crops)
 
 Every script uses these paths by default, so `--weights` and `--ckpt` are only needed for other files.
@@ -200,7 +200,7 @@ Note: the model is DeepCrack-pretrained only. It is not reliable on pavers until
 
 Detect + crop, dimensions, weight, crack mask, crack length and grade for all 3 blocks in one go.
 Grade: **Reject** when the L/W/H or weight tolerance check fails, otherwise the classifier's Type A/B/C on the whole block crop (grayscale). `crack_type` and `crack_ratio` in `summary.json` give the Type by the 1/3 rule from the measured longest crack (A no crack, B ≤ 1/3 of the block side it runs along, C longer), to check the classifier against.
-The classifier is D1 (MSA-MobileNet, the Proposed Design, `models/d1_msa_mobilenet.pth`); `--design d2|d3|a0` swaps it, `--design none` skips grading.
+The classifier is D1 (MSA-MobileNet, `models/d1_msa_mobilenet.pth`); `--design d2|d3|d1_base|d2_base|d3_base` swaps it, `--design none` skips grading.
 
 Live, one window (both cameras on top, results table below). SPACE / Capture grabs top + side + load cells,
 R back to live, Q quits:
