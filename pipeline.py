@@ -159,7 +159,7 @@ def save(res, off, out, meta):
         cv2.imwrite(f"{d}/side_overlay.png", draw_side(res["side"]["image"], res["side"]))
     cv2.imwrite(f"{d}/overlay.png", draw(res))
     cv2.imwrite(f"{d}/table.png", draw_table(res))
-    keep = ("label", "L_mm", "W_mm", "H_mm", "H_source", "side_px", "fill", "tolerance", "reasons",
+    keep = ("label", "L_mm", "W_mm", "H_mm", "H_source", "H_fit_mm", "H_marker_mm", "side_px", "fill", "tolerance", "reasons",
             "crack_mm", "crack_px", "crack_pieces", "crack_mm_per_px", "weight_g", "crack_type", "crack_ratio", "class_grade", "grade")
     blocks = []
     for b in res["blocks"]:
@@ -181,7 +181,7 @@ def save(res, off, out, meta):
     print(f"timings {res['timings']} -> {d}")
 
 
-CSV_COLS = ("capture", "label", "L_mm", "W_mm", "H_mm", "H_source", "side_px", "weight_g", "tolerance", "crack_mm",
+CSV_COLS = ("capture", "label", "L_mm", "W_mm", "H_mm", "H_source", "H_fit_mm", "H_marker_mm", "side_px", "weight_g", "tolerance", "crack_mm",
             "crack_px", "grade", "reasons")
 
 
@@ -292,7 +292,9 @@ def report_setup(calib, a, use_side, scale):
     dims = (f"ON (--scale_ref {a.scale_ref:g} mm marker)" if a.scale_ref else
             f"ON (mm_per_px_bed {calib['mm_per_px_bed']:.4f})" if "mm_per_px_bed" in calib else
             "OFF: no mm_per_px_bed in the calib file and no --scale_ref (dimensions.py --save_calib)")
-    h = ("not measured (no side camera)" if not use_side else "side camera, calibrated" if "side_coef" in calib
+    h = ("not measured (no side camera)" if not use_side else
+         "side camera, " + " + ".join(n for k, n in (("side_marker_mm", "side ArUco"), ("side_coef", "side_coef")) if k in calib)
+         if "side_coef" in calib or "side_marker_mm" in calib
          else "side camera NOT calibrated: H shows - (dimensions.py --known_mm)")
     print(f"setup: L/W {dims}\n       H {h}\n       weight {'on ' + a.scale if scale is not None else 'off (no --scale)'}")
 

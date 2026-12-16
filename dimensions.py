@@ -4,18 +4,23 @@ dimensions.py - length / width / height of each block in mm (objective 1.2).
 L, W : top camera. Block outline inside each YOLO box, corrected for the side wall a wide lens sees on
        blocks away from the image centre, then pixels -> mm at the block's TOP-FACE plane.
 H    : side camera, lens about level with the blocks. Front-face height in px -> mm from side_coef
-       (--known_mm for one block, or --fit_side on several caliper-measured heights).
+       (--known_mm for one block, or --fit_side on several caliper-measured heights), or from an ArUco card standing
+       in the blocks' front-face plane (side_marker_mm in calib.json). With both, the marker wins and a >1 mm
+       disagreement warns (side camera moved).
+Tolerance: nominal_mm [L, W, H] in calib.json (or --nominal); tol_mm defaults to ASTM C936 (1.6, 1.6, 3.2).
 
 Scale (mm/px), pick one:
   --scale_ref 50      ArUco marker (DICT_4X4_50, id any) lying on the bed, black square side measured as 50 mm.
                       Works on phone photos. --save_calib stores the scale so later runs need no marker.
-  --calib calib.json  stored values: K, dist (from --calibrate_camera), mm_per_px_bed, cam_height_mm, side_coef
+  --calib calib.json  stored values: K, dist (from --calibrate_camera), side_K, side_dist (--camera side),
+                      mm_per_px_bed, cam_height_mm, side_coef, side_marker_mm, nominal_mm, tol_mm
 
 Examples:
   python dimensions.py --make_marker marker.png                       (print it, measure the black square)
   python dimensions.py --img top.jpg --side_img side.jpg --calib calib.json
   python dimensions.py --side_img side.jpg --known_mm 60.2 --block Middle --calib calib.json
   python dimensions.py --calibrate_camera checker_photos/ --board 9x6 --square_mm 25 --calib calib.json
+  python dimensions.py --calibrate_camera side_checker/ --camera side --calib calib.json
   python dimensions.py --fit_side side_samples.csv --calib calib.json   (CSV rows: side_px,height_mm)
   python dimensions.py --selftest
 
@@ -32,6 +37,8 @@ import numpy as np
 from block_detect import detect_blocks, draw_overlay
 
 ARUCO = cv2.aruco.DICT_4X4_50
+TOL_ASTM_C936 = (1.6, 1.6, 3.2)   # mm, L/W +/- 1/16 in, H +/- 1/8 in (ASTM C936 pavers)
+H_AGREE_MM = 1.0                  # side ArUco vs side_coef: larger gap = side camera moved
 
 
 # ----------------------------------------------------------------------------------------------- scale
@@ -59,7 +66,9 @@ def undistort(img, calib):
 
 def marker_scale(img, side_mm, calib):
     """mm/px on the bed plane from an ArUco marker; also camera height if K is known. None if no marker."""
-    det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(ARUCO), cv2.aruco.DetectorParameters())
+    p = cv2.aruco.DetectorParameters()
+    p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX   # default corners read the side 1 px short (1%)
+    det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(ARUCO), p)
     corners, ids, _ = det.detectMarkers(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
     if ids is None:
         return None
@@ -156,7 +165,7 @@ def fit_line(csv_path, x_name):
     return coef.tolist()
 
 
-def side_heights(img, model, conf=0.5, flip=False, mid_frac=0.7, search_frac=0.08):
+def side_heights(img, model, conf=0.5, flip=False, mid_frac=0.7, search_frac=0.08, ignore_pts=()):
     """Side camera (lens about level with the blocks): front-face height in px of each block.
     YOLO (models/height_detection.pt) finds each front face; its box edges are a few px off, so in every column of
     the middle mid_frac of the box the vertical brightness change is averaged across columns (concrete texture
@@ -165,8 +174,9 @@ def side_heights(img, model, conf=0.5, flip=False, mid_frac=0.7, search_frac=0.0
     edge (the silhouette) is not the block height. On 28 labelled photos this cut the spread between the 3 blocks of
     one photo from 9.2 to 8.5 px vs the raw box; box_px is kept so calipers can decide (--fit_side on either).
     flip: the side camera faces the row from the other side, so its left-to-right order is Right, Middle, Left.
-    ponytail: lens at about block mid-height removes the top strip and the ambiguity."""
-    res = detect_blocks(img, model, conf=conf)
+    ponytail: lens at about block mid-height removes the top strip and the ambiguity.
+    ignore_pts: e.g. the side ArUco centre, so a YOLO box on the marker card is not a block."""
+    res = detect_blocks(img, model, conf=conf, ignore_pts=ignore_pts)
     gray = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (5, 5), 0)
     gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1))
     for b in res["blocks"]:
@@ -193,7 +203,8 @@ def draw_side(img, res):
             x1, _, x2, y2 = b["box"]
             for y in (b["top"], b["bottom"]):
                 cv2.line(vis, (x1, round(y)), (x2, round(y)), (0, 0, 255), max(1, round(s)))
-            t = (f"{np.polyval(res['side_coef'], b['h_px']):.1f} mm" if res.get("side_coef") is not None
+            t = (f"{b['h_px'] * res['side_mm_per_px']:.1f} mm" if res.get("side_mm_per_px") else
+                 f"{np.polyval(res['side_coef'], b['h_px']):.1f} mm" if res.get("side_coef") is not None
                  else "not calibrated")
             cv2.putText(vis, t, (x1 + 10, y2 - int(15 * s)), cv2.FONT_HERSHEY_SIMPLEX, s, (0, 0, 255), max(2, round(s * 2)))
     return vis
@@ -206,22 +217,44 @@ def one_block_coef(known_mm, h_px):
     return [known_mm / h_px, 0.0]
 
 
+def prep_side(side, calib):
+    """Side frame undistorted (side_K/side_dist) + side ArUco scale (marker_scale dict, or None). Used by the pipeline
+    and by the side-only calibration run, so --fit_side px match pipeline px."""
+    if "side_K" in calib:
+        side = undistort(side, dict(K=calib["side_K"], dist=calib["side_dist"]))
+    return side, (marker_scale(side, calib["side_marker_mm"], {}) if "side_marker_mm" in calib else None)
+
+
 def side_height(res, side, side_model, calib, conf=0.5):
-    """Side-camera height onto res["blocks"], matched by label: side_px, plus H_mm / H_source="side" when side_coef
-    is calibrated (--fit_side). Sets res["side"]. Needs no top-view mm scale. Returns warnings."""
-    res["side"] = side_heights(side, side_model, conf=conf, flip=calib.get("side_flip", False))
-    res["side"]["side_coef"] = calib.get("side_coef")
+    """Side-camera height onto res["blocks"], matched by label: side_px, H_fit_mm (side_coef), H_marker_mm (side
+    ArUco, side_marker_mm = its black-square side, card standing in the blocks' front-face plane), and H_mm /
+    H_source: the marker when found ("side_marker"), else side_coef ("side"). Both are kept for the caliper check.
+    The side frame is undistorted with side_K/side_dist when present. Sets res["side"]. Needs no top-view mm scale.
+    ponytail: the marker gives scale only; an edge-detection offset that --fit_side absorbs stays in H_marker_mm."""
+    side, mk = prep_side(side, calib)
+    res["side"] =side_heights(side, side_model, conf=conf, flip=calib.get("side_flip", False),
+                               ignore_pts=[mk["marker_px"]] if mk else ())
+    coef, mpp = calib.get("side_coef"), mk and mk["mm_per_px_bed"]
+    res["side"].update(side_coef=coef, side_mm_per_px=mpp)
     warn, px = [], {}
     if res["side"]["status"] != "ok":
         warn.append(f"side camera: {res['side']['message']} Side height not measured.")
     else:
         px = {s["label"]: s["h_px"] for s in res["side"]["blocks"]}
-    if "side_coef" not in calib:
+    if "side_marker_mm" in calib and mk is None:
+        warn.append("side ArUco not found" + (": H from side_coef" if coef else ""))
+    if coef is None and mk is None:
         warn.append("side camera not calibrated (dimensions.py --known_mm): height not measured")
     for b in res["blocks"]:
-        b["side_px"] = px.get(b["label"])
-        if b["side_px"] is not None and "side_coef" in calib:
-            b.update(H_mm=float(np.polyval(calib["side_coef"], b["side_px"])), H_source="side")
+        p = b["side_px"] = px.get(b["label"])
+        fit = float(np.polyval(coef, p)) if p is not None and coef is not None else None
+        mark = float(p * mpp) if p is not None and mpp else None
+        b.update(H_fit_mm=fit, H_marker_mm=mark)
+        if mark is not None or fit is not None:
+            b.update(H_mm=mark if mark is not None else fit, H_source="side_marker" if mark is not None else "side")
+        if mark is not None and fit is not None and abs(mark - fit) > H_AGREE_MM:
+            warn.append(f"{b['label']}: side ArUco H {mark:.1f} vs side_coef H {fit:.1f} mm: side camera moved? "
+                        f"redo --fit_side")
     return warn
 
 
@@ -255,6 +288,8 @@ def measure(img, model, calib, scale_ref=None, nominal=None, tol=None, min_fill=
         sc.update(m)
     if "mm_per_px_bed" not in sc:
         raise SystemExit("no scale: use --scale_ref or a --calib with mm_per_px_bed (see --save_calib)")
+    nominal = nominal or sc.get("nominal_mm")
+    tol = tol or sc.get("tol_mm") or (TOL_ASTM_C936 if nominal else None)
     res = detect_blocks(img, model, **det_kw)
     warn = []
     if side is not None:
@@ -305,7 +340,8 @@ def save(res, out, stem):
     cv2.imwrite(f"{out}/{stem}_dims.png", draw(res["image"], res))
     if "side" in res:
         cv2.imwrite(f"{out}/{stem}_side.png", draw_side(res["side"]["image"], res["side"]))
-    keep = ("label", "box", "L_mm", "W_mm", "H_mm", "H_source", "side_px", "fill", "tolerance", "reasons")
+    keep = ("label", "box", "L_mm", "W_mm", "H_mm", "H_source", "H_fit_mm", "H_marker_mm", "side_px", "fill",
+            "tolerance", "reasons")
     blocks = [{k: (list(map(int, b[k])) if k == "box" else b.get(k)) for k in keep} for b in res["blocks"]]
     with open(f"{out}/{stem}_dims.json", "w") as f:
         json.dump(dict(status=res["status"], message=res["message"], warnings=res["warnings"], blocks=blocks), f, indent=1)
@@ -389,6 +425,32 @@ def selftest():
     assert draw_side(side, s).shape == side.shape
     assert np.polyval(one_block_coef(60.0, 300.0), 290.0) == 58.0
     assert draw_side(side, dict(s, side_coef=one_block_coef(60.0, 300.0))).shape == side.shape
+
+    # 5. Side ArUco in the front-face plane: 100 px marker called 20 mm -> 0.2 mm/px, the same scale as coef.
+    #    YOLO also boxes the marker card; it must not count as a block.
+    mk = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(ARUCO), 1, 100)
+    side_m = side.copy()
+    side_m[10:150, 650:790] = 255
+    side_m[30:130, 670:770] = mk[..., None]
+    sm = FakeYOLO(sboxes + [[650, 10, 790, 150]])
+    r = measure(img, FakeYOLO(boxes), dict(calib, side_coef=coef, side_marker_mm=20.0), side=side_m, side_model=sm)
+    assert [b["H_source"] for b in r["blocks"]] == ["side_marker"] * 3, (r["side"]["status"], r["warnings"])
+    assert all(abs(b["H_marker_mm"] - b["H_fit_mm"]) < 0.5 for b in r["blocks"]), [(b["H_marker_mm"], b["H_fit_mm"]) for b in r["blocks"]]
+    assert not any("moved" in w for w in r["warnings"]), r["warnings"]
+    assert draw_side(r["side"]["image"], r["side"]).shape == side.shape
+    r = measure(img, FakeYOLO(boxes), dict(calib, side_coef=coef, side_marker_mm=22.0), side=side_m, side_model=sm)
+    assert any("moved" in w for w in r["warnings"]), r["warnings"]          # 10% apart: camera bumped
+    r = measure(img, FakeYOLO(boxes), dict(calib, side_coef=coef, side_marker_mm=20.0), side=side,
+                side_model=FakeYOLO(sboxes))                                  # marker out of view: fit, warned
+    assert [b["H_source"] for b in r["blocks"]] == ["side"] * 3 and any("ArUco not found" in w for w in r["warnings"])
+
+    # 6. Standard from calib.json: nominal_mm alone -> ASTM C936 tolerance
+    h60 = dict(calib, side_coef=[0.0, 60.0])                                  # every block H = 60 mm
+    kw = dict(side=side, side_model=FakeYOLO(sboxes))
+    r = measure(img, FakeYOLO(boxes), dict(h60, nominal_mm=[200, 100, 60]), **kw)
+    assert [b["tolerance"] for b in r["blocks"]] == ["pass"] * 3, [b["reasons"] for b in r["blocks"]]
+    r = measure(img, FakeYOLO(boxes), dict(h60, nominal_mm=[198, 100, 60]), **kw)
+    assert all(b["tolerance"] == "fail" for b in r["blocks"]), [b["L_mm"] for b in r["blocks"]]   # 2 mm > 1.6
     print("selftest: ALL PASS")
 
 
@@ -409,6 +471,7 @@ def main():
     ap.add_argument("--calibrate_camera", metavar="DIR")
     ap.add_argument("--board", default="9x6", help="checkerboard INNER corners, cols x rows")
     ap.add_argument("--square_mm", type=float, default=25.0)
+    ap.add_argument("--camera", default="top", choices=("top", "side"), help="which camera --calibrate_camera is for")
     ap.add_argument("--fit_side", metavar="CSV", help="rows side_px,height_mm -> side_coef in --calib")
     ap.add_argument("--known_mm", type=float, help="with --side_img: caliper height of --block -> side_coef (one block)")
     ap.add_argument("--block", default="Middle", choices=("Left", "Middle", "Right"), help="block measured for --known_mm")
@@ -422,7 +485,8 @@ def main():
         return print(f"wrote {a.make_marker}: print it flat (no 'fit to page' distortion matters, you measure it), "
                      f"then measure the black square side with calipers -> --scale_ref")
     if a.calibrate_camera:
-        return save_calib(a.calib, **calibrate_camera(a.calibrate_camera, tuple(map(int, a.board.split("x"))), a.square_mm))
+        c = calibrate_camera(a.calibrate_camera, tuple(map(int, a.board.split("x"))), a.square_mm)
+        return save_calib(a.calib, **(c if a.camera == "top" else dict(side_K=c["K"], side_dist=c["dist"])))
     if a.fit_side:
         return save_calib(a.calib, side_coef=fit_line(a.fit_side, "side_px"))
     from ultralytics import YOLO
@@ -431,21 +495,26 @@ def main():
     side = cv2.imread(a.side_img) if a.side_img else None
     assert a.side_img is None or side is not None, f"could not read {a.side_img}"
     side_model = YOLO(a.side_weights) if a.side_img else None
-    if a.side_img and not a.img:   # calibration: side photo only
-        s = side_heights(side, side_model, conf=a.conf, flip=calib.get("side_flip", False))
+    if a.side_img and not a.img:   # calibration: side photo only, same undistort + marker skip as side_height()
+        side, mk = prep_side(side, calib)
+        s = side_heights(side, side_model, conf=a.conf, flip=calib.get("side_flip", False),
+                         ignore_pts=[mk["marker_px"]] if mk else ())
         if a.known_mm:
             px = {b["label"]: b["h_px"] for b in s["blocks"]}.get(a.block)
             if px is None:
                 raise SystemExit(f"{a.block} block not found in {a.side_img} ({s['message'] or s['status']}): not saved")
             calib["side_coef"] = one_block_coef(a.known_mm, px)
             save_calib(a.calib, side_coef=calib["side_coef"])
-        s["side_coef"] = calib.get("side_coef")
+        s.update(side_coef=calib.get("side_coef"), side_mm_per_px=mk and mk["mm_per_px_bed"])
         os.makedirs(a.out, exist_ok=True)
         stem = os.path.splitext(os.path.basename(a.side_img))[0]
         cv2.imwrite(f"{a.out}/{stem}_side.png", draw_side(side, s))
         for b in s["blocks"]:
-            H = f"  H {np.polyval(calib['side_coef'], b['h_px']):.2f} mm" if "side_coef" in calib else ""
+            H = f"  H fit {np.polyval(calib['side_coef'], b['h_px']):.2f} mm" if "side_coef" in calib else ""
+            H += f"  H marker {b['h_px'] * mk['mm_per_px_bed']:.2f} mm" if mk else ""
             print(f"  {b['label']}: side_px {b['h_px']:.1f}  (box {b['box_px']:.0f}){H}")
+        if "side_marker_mm" in calib and mk is None:
+            print("  WARNING: side ArUco not found")
         print(f"{s['status']}: {s['message'] or 'ok'} -> {a.out}/{stem}_side.png")
         raise SystemExit(0 if s["status"] == "ok" else 1)
     kw = dict(model=YOLO(a.weights), calib=calib, scale_ref=a.scale_ref,

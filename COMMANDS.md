@@ -35,6 +35,7 @@ python infer.py --selftest
 python dimensions.py --selftest
 python pipeline.py --selftest
 python loadcell.py --selftest
+python caliper_check.py --selftest
 ```
 
 Each prints `ALL PASS` (or the passing checks). Run them after any code change.
@@ -112,6 +113,18 @@ Use at least 6 blocks of different heights (or the same blocks raised on shims o
 camera looks at the row from the back, so its left is the top camera's right, add `"side_flip": true` to `calib.json`.
 Redo the fit whenever the side camera moves.
 
+Side-camera lens calibration (do it before the fit above, so the fit uses undistorted px): about 15 checkerboard
+photos taken with the side camera:
+
+```bash
+python dimensions.py --calibrate_camera side_checker/ --camera side --board 9x6 --square_mm 25 --calib calib.json
+```
+
+Side ArUco (catches a bumped side camera): print `marker.png` small enough to fit beside the row, glue it on a
+stiff card standing in the blocks' front-face plane (against the stop, never hidden by a block), measure its black
+square, and add `"side_marker_mm": <mm>` to `calib.json`. H then comes from the marker (`H_source` side_marker),
+the fit is kept as `H_fit_mm`, and a gap above 1 mm warns that the camera moved.
+
 ### Measuring
 
 Top + side photo using `calib.json` (H from the side camera, also used to correct L/W):
@@ -122,11 +135,26 @@ python dimensions.py --img top.jpg --side_img side.jpg --calib calib.json
 
 Live webcams: use `pipeline_ui.py` (below).
 
-Pass/fail against the standard (fill in the real values, there are no defaults):
+Pass/fail against the standard: put the blocks' nominal size in `calib.json` once, `"nominal_mm": [L, W, H]`.
+Tolerance defaults to ASTM C936 (1.6, 1.6, 3.2 mm); override with `"tol_mm"` or `--nominal` / `--tol`:
 
 ```bash
 python dimensions.py --img photo.jpg --calib calib.json --nominal 200,100,60 --tol 1.6,1.6,3.2
 ```
+
+A block out of tolerance (L/W/H or weight) is graded Type C by the pipeline.
+
+### Accuracy against calipers (objective 2)
+
+Capture the test blocks with `pipeline_ui.py`, then write the caliper sheet, fill 3 readings per dimension, compare:
+
+```bash
+python caliper_check.py --template caliper.csv
+python caliper_check.py caliper.csv
+```
+
+Writes `evaluation/results/dimension_accuracy.csv`: bias, MAE, max error per dimension and Left/Middle/Right,
+against L/W 0.5 mm and H 1.0 mm.
 
 Options: `--conf`, `--out` (default `dims_out`).
 Output: `*_dims.png` (outline, L/W/H, pass/fail) and `*_dims.json`. `bad_outline` = outline not rectangular enough, numbers not trusted.
