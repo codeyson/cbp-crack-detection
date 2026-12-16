@@ -370,7 +370,7 @@ class App:
         for b in res["blocks"]:
             tol = b.get("tolerance")
             grade = b.get("grade", "-")
-            tag = "fail" if tol == "fail" or grade == "Reject" else "pass" if tol == "pass" else \
+            tag = "fail" if tol == "fail" else "pass" if tol == "pass" else \
                 "none" if tol is None else "other"
             self.table.insert("", "end", tags=(tag,), values=(
                 b["label"], fmt(b.get("L_mm")), fmt(b.get("W_mm")), pipeline.h_cell(b), fmt(b.get("weight_g")),

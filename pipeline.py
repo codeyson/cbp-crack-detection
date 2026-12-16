@@ -4,7 +4,7 @@ pipeline.py - one capture -> 3 blocks -> dimensions + weight + crack length + gr
     detect + crop (block_detect) -> L/W/H (dimensions.measure) -> weight (loadcell) -> crack U-Net on each crop
     (infer) -> crack length + rule Type on the block interior (crack_length) -> Type classifier on each whole crop
     (evaluation/designs.py, default D1 = trade-off winner) -> overlay window + saved record
-    grade: Reject when the L/W/H or weight tolerance check fails, else the classifier's A/B/C.
+    grade: Type C when the L/W/H or weight tolerance check fails, else the classifier's A/B/C (objective 1.3).
 
 Live:     python pipeline_ui.py (cameras + load cells, same run() / save()).
 Offline:  python pipeline.py --img top.png [--side_img side.png]
@@ -32,7 +32,7 @@ def run(off, model, predict_fn, calib, scale_ref=None, nominal=None, tol=None, t
     """off = top-camera frame (BGR). Returns measure()-style dict + per-block crack fields, "dims", "timings".
     weights: loadcell.read_weights() dict, read at capture time -> weight_g per block, tolerance fail when
     |weight_g - nominal_g| > tol_g. classify: image (BGR) -> "A"|"B"|"C" (designs.load), run on the whole block
-    crop; grade = "Reject" when the tolerance check failed, else the classifier's Type. crack_type / crack_ratio: the
+    crop; grade = "C" when the tolerance check failed, else the classifier's Type. crack_type / crack_ratio: the
     Type by the 1/3 rule from the measured longest crack (crack_length.crack_type), kept next to the classifier's
     Type to validate it. Crack model and classifier only run when status == "ok"."""
     t0 = time.perf_counter()
@@ -70,7 +70,7 @@ def run(off, model, predict_fn, calib, scale_ref=None, nominal=None, tol=None, t
         if classify:   # tolerance is final here: add_weights ran before this loop
             t = time.perf_counter()
             b["class_grade"] = classify(b["crop"])   # whole block: the 1/3 rule needs the block in view
-            b["grade"] = "Reject" if b.get("tolerance") == "fail" else b["class_grade"]
+            b["grade"] = "C" if b.get("tolerance") == "fail" else b["class_grade"]
             res["timings"][f"grade_{b['label']}_s"] = round(time.perf_counter() - t, 3)
     if res["dims"] and not all(Z and b.get("H_mm") for b in res["blocks"]):
         res["warnings"].append("crack mm uses the bed scale (no camera height or block height): reads too long")
@@ -139,7 +139,7 @@ def draw_table(res):
             put(t, x, y)
         put(result, cols[-2][1], y, col)
         g = b.get("grade", "-")
-        put(g, cols[-1][1], y, {"A": (0, 160, 0), "B": (0, 140, 255), "C": (0, 90, 255), "Reject": (0, 0, 220)}.get(g, (0, 0, 0)))
+        put(g, cols[-1][1], y, {"A": (0, 160, 0), "B": (0, 140, 255), "C": (0, 90, 255)}.get(g, (0, 0, 0)))
     y0 = 70 + 50 * len(res["blocks"])
     for i, n in enumerate(notes):
         cv2.putText(img, n, (20, y0 + 26 * i + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 200), 1)
@@ -238,7 +238,7 @@ def selftest():
     t = draw_table(r)
     assert t.ndim == 3 and t.shape[1] >= 600
     r = run(img, yolo, dark, dict(mm_per_px_bed=0.5), weights=w, nominal_g=1000, tol_g=50, classify=lambda c: "B")
-    assert [b["grade"] for b in r["blocks"]] == ["B", "Reject", "B"]  # weight fail overrides the classifier
+    assert [b["grade"] for b in r["blocks"]] == ["B", "C", "B"]       # weight fail -> Type C over the classifier
     assert r["blocks"][1]["class_grade"] == "B" and draw_table(r).shape[1] >= 900 and draw(r).shape == img.shape
     seen = []
     r = run(img, yolo, dark, dict(mm_per_px_bed=0.5), classify=lambda c: seen.append(c.shape) or "A")
