@@ -93,26 +93,47 @@ Run all commands from the repo folder, with the venv active.
 
 ### Part B: Build the dataset
 
-5. Agree on the A/B/C crack thresholds with the adviser. **Do this before labeling.** Changing them later means relabeling everything.
-6. Capture blocks on the rig. Each SPACE press saves one crop per block. Aim for **at least 100 crops per grade**, under the same camera and lighting that will be used in the final system.
+Types follow the revised criteria: **A** no visible crack, **B** longest crack ≤ 1/3 of the block dimension it runs along, **C** longer (`crack_length.crack_type`). Training has two stages, both 3-class:
+
+- **Stage 1, pre-train on CICS** (public, 330 px grayscale tiles; the tile stands in for the block, so labels are a proxy).
+- **Stage 2, fine-tune and test on rig crops of whole blocks**, labelled by the rule. The test result for the paper comes from stage 2.
+
+5. Get the A/B/C criteria validated by the expert and adviser. **Do this before labeling.** Changing them later means relabeling everything.
+6. Stage 1 data. Split CICS by photo (rotated, flipped, resized and re-saved copies are grouped by perceptual hash and stay in one split; val and test keep one image per photo), then relabel B/C by the measured longest crack. Each command ends with a leak check that must say `leaks: 0 ... 0`:
+
+   ```bash
+   python evaluation/make_split.py raw dataset_clean
+   python evaluation/relabel.py dataset_clean dataset_rule
+   python evaluation/make_split.py --check dataset_rule
+   ```
+
+   `dataset_rule/labels.csv` lists every photo with its measured ratio. CICS cracked photos where the U-Net finds no crack are left out; CICS no-crack photos where it finds one stay A and are marked `check`.
+7. Stage 2 data. Capture blocks on the rig, each block once per pose. Aim for **at least 100 blocks per Type**, under the final camera and lighting:
 
    ```bash
    python block_detect.py --cam 0 --conf 0.3 --out captures
+   python evaluation/relabel.py --suggest captures raw_rig
    ```
 
-7. Sort the `*_crop.png` files by hand into `raw/A`, `raw/B`, `raw/C`. Have two people label when possible, and settle disagreements together.
-8. Split the crops into train, validation and test sets (70/15/15 per grade, fixed seed):
+   `--suggest` sorts the `*_crop.png` files into `raw_rig/A|B|C` by the rule. **Check every crop by eye** and move wrong ones; two people when possible. Then split: `python evaluation/make_split.py raw_rig rig_split`.
 
-   ```bash
-   python evaluation/make_split.py raw dataset
-   ```
-
-   From now on, **never use `dataset/test` for anything except step 11.**
+   From now on, **never use any `test` folder for anything except step 11.**
 
 ### Part C: Final evaluation
 
-9. Train in Colab:
-   - Zip the dataset (`python -c "import shutil; shutil.make_archive('dataset', 'zip', '.', 'dataset')"`) and upload `dataset.zip` to Google Drive at `MyDrive/cbp/dataset.zip`. One zip uploads much faster than thousands of files.
+8. Stage 2 fine-tune (after step 9), per design, from its stage 1 weights. Rig sets are small, so the laptop CPU is enough:
+
+   ```bash
+   python evaluation/train.py --design d1 --data rig_split --init models/d1_mobilenet_v3_large.pth --out models_rig --lr 1e-4
+   ```
+
+   Repeat for `d2` (`models/d2_efficientnet_b0.pth`) and `d3` (`models/d3_resnet18.pth`). Fine-tune time goes to `results/finetune/training_time.csv`. Evaluate on the rig test set in step 11 with `--data rig_split --weights models_rig/<file>.pth`.
+9. Stage 1 train in Colab:
+   - Zip `dataset_rule` as `dataset/...` (the notebook expects that folder name) and upload `dataset.zip` to Google Drive at `MyDrive/cbp/dataset.zip`. One zip uploads much faster than thousands of files:
+
+     ```bash
+     python -c "import os, zipfile; z = zipfile.ZipFile('dataset.zip', 'w'); [z.write(os.path.join(d, f), os.path.join('dataset', os.path.relpath(os.path.join(d, f), 'dataset_rule'))) for d, _, fs in os.walk('dataset_rule') for f in fs]; z.close()"
+     ```
    - Open `evaluation/train_designs.ipynb` in Colab and pick the T4 GPU.
    - Run all cells. It trains D1, D2 and D3 with the same settings.
    - It downloads `designs_out.zip`, which holds the weights and `training_time.csv`. This is the **final** training time.

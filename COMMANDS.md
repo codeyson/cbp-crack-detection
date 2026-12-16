@@ -170,7 +170,7 @@ Note: the model is DeepCrack-pretrained only. It is not reliable on pavers until
 ## End-to-end pipeline: `pipeline_ui.py` / `pipeline.py` (start here)
 
 Detect + crop, dimensions, weight, crack mask, crack length and grade for all 3 blocks in one go.
-Grade: **Reject** when the L/W/H or weight tolerance check fails, otherwise the classifier's A/B/C: it grades 330 px grayscale patches of the block interior (what it was trained on) and the most common patch grade wins (`grade_patches` in `summary.json`).
+Grade: **Reject** when the L/W/H or weight tolerance check fails, otherwise the classifier's Type A/B/C on the whole block crop (grayscale). `crack_type` and `crack_ratio` in `summary.json` give the Type by the 1/3 rule from the measured longest crack (A no crack, B ≤ 1/3 of the block side it runs along, C longer), to check the classifier against.
 The classifier is D1 (MobileNetV3, the trade-off winner, `models/d1_mobilenet_v3_large.pth`); `--design d2|d3` swaps it, `--design none` skips grading.
 
 Live, one window (both cameras on top, results table below). SPACE / Capture grabs top + side + load cells,

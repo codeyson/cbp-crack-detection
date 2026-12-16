@@ -13,6 +13,7 @@ the largest that keeps the design about as fast as D1: D1 224 px 23.2 ms, D2 160
 The full D2/D3 at 192 px were also tried: slower (29.5 / 25.0 ms) and not consistently more accurate.
 
     train("d1", "dataset", epochs=30, out="models")   # dataset/{train,val}/{A,B,C}/*.png, input size IMGSZ["d1"]
+    train("d1", "rig_split", epochs=30, out="models_rig", lr=1e-4, init="models/d1_mobilenet_v3_large.pth")  # fine-tune
     predict = load("d1", "models/d1_mobilenet_v3_large.pth")
     predict(cv2.imread("crop.png"))                               # -> "A"
 
@@ -32,6 +33,7 @@ DESIGNS = dict(d1="mobilenet_v3_large", d2="efficientnet_b0", d3="resnet18")
 SOURCE = dict(d1="mobilenetv3.py", d2="efficientnet.py", d3="resnet.py")   # in torchvision/models/
 IMGSZ = dict(d1=224, d2=160, d3=224)                                         # input px per design (see top)
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]                   # ImageNet
+GRAY = transforms.Grayscale(3)   # CICS is grayscale, rig crops are colour: every design sees gray in train and predict
 
 
 def build(design, n_classes=3, pretrained=True):
@@ -51,19 +53,24 @@ def weights_path(design, out="models"):
     return os.path.join(out, f"{design}_{DESIGNS[design]}.pth")
 
 
-def train(design, data_dir, epochs=30, imgsz=None, out="models", batch=32, lr=1e-3, seed=0, pretrained=True):
+def train(design, data_dir, epochs=30, imgsz=None, out="models", batch=32, lr=1e-3, seed=0, pretrained=True, init=None):
+    """init: weights of an earlier train() run to start from (fine-tune CICS -> rig) instead of ImageNet."""
     imgsz = imgsz or IMGSZ[design]
     torch.manual_seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    norm = [transforms.ToTensor(), transforms.Normalize(MEAN, STD)]
+    norm = [transforms.ToTensor(), transforms.Normalize(MEAN, STD)]   # inputs go gray first (GRAY), see load()
     train_ds = datasets.ImageFolder(f"{data_dir}/train", transforms.Compose(
-        [transforms.RandomResizedCrop(imgsz, scale=(0.8, 1.0)), transforms.RandomHorizontalFlip(),
+        [GRAY, transforms.RandomResizedCrop(imgsz, scale=(0.8, 1.0)), transforms.RandomHorizontalFlip(),
          transforms.RandomVerticalFlip()] + norm))
-    val_ds = datasets.ImageFolder(f"{data_dir}/val", transforms.Compose([transforms.Resize((imgsz, imgsz))] + norm))
+    val_ds = datasets.ImageFolder(f"{data_dir}/val", transforms.Compose([GRAY, transforms.Resize((imgsz, imgsz))] + norm))
     train_dl = torch.utils.data.DataLoader(train_ds, batch, shuffle=True, num_workers=2)
     val_dl = torch.utils.data.DataLoader(val_ds, batch, num_workers=2)
 
-    model = build(design, len(train_ds.classes), pretrained).to(device)
+    model = build(design, len(train_ds.classes), pretrained and not init).to(device)
+    if init:
+        ckpt = torch.load(init, map_location=device)
+        assert ckpt["classes"] == train_ds.classes, f"{init} has classes {ckpt['classes']}, data has {train_ds.classes}"
+        model.load_state_dict(ckpt["state_dict"])
     opt = torch.optim.Adam(model.parameters(), lr)
     loss_fn = nn.CrossEntropyLoss()
     path, best = weights_path(design, out), -1.0
@@ -97,7 +104,7 @@ def load(design, weights=None, imgsz=None):
     mean, std = torch.tensor(MEAN).view(3, 1, 1), torch.tensor(STD).view(3, 1, 1)
 
     def predict(img_bgr):
-        rgb = cv2.cvtColor(cv2.resize(img_bgr, (imgsz, imgsz)), cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(cv2.cvtColor(cv2.resize(img_bgr, (imgsz, imgsz)), cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2RGB)
         x = (torch.from_numpy(rgb).permute(2, 0, 1).float() / 255 - mean) / std
         with torch.no_grad():
             return classes[model(x[None]).argmax(1).item()]

@@ -1,5 +1,5 @@
 """
-crack_length.py - crack mask -> total crack length in mm (reported; the grade comes from the classifier)
+crack_length.py - crack mask -> crack length in mm, and the crack Type (A/B/C) by the 1/3 rule (crack_type)
 
     mask -> keep block interior -> fill small holes, drop small blobs -> skeleton (1 px centre line)
          -> prune short side spurs -> length in px (straight step 1, diagonal sqrt2) -> x mm_per_px
@@ -69,8 +69,28 @@ def crack_length_mm(mask, mm_per_px, min_area_px=30, spur_px=8, valid_region=Non
     m = remove_small_blobs(m, min_area_px)
     sk = prune_spurs(skeletonize(m), spur_px)
     px = skeleton_length_px(sk)
-    return {"length_mm": px * mm_per_px, "length_px": px,
-            "n_pieces": int(ndi.label(sk, structure=_S8)[1]), "skeleton": sk}
+    lab, n = ndi.label(sk, structure=_S8)
+    longest, axis = 0.0, None
+    for i in range(1, n + 1):                             # longest single crack and the image axis it runs along
+        piece = lab == i
+        p = skeleton_length_px(piece)
+        if p > longest:
+            ys, xs = np.nonzero(piece)
+            longest, axis = p, "x" if np.ptp(xs) >= np.ptp(ys) else "y"
+    return {"length_mm": px * mm_per_px, "length_px": px, "n_pieces": int(n), "skeleton": sk,
+            "longest_mm": longest * mm_per_px, "longest_px": longest, "longest_axis": axis}
+
+
+def crack_type(res, block_w_px, block_h_px):
+    """Type from the revised criteria: A no crack; B longest crack <= 1/3 of the block dimension it runs along;
+    C longer. res = crack_length_mm() of the block; block_w_px/block_h_px = block size along image x/y in the same px.
+    Returns (type, ratio).
+    ponytail: "runs along" = the wider side of the crack's bounding box; a 45-degree crack picks x. Branches stay
+    part of their crack (spurs pruned). Expert validation of the criteria may change both."""
+    if not res["longest_px"]:
+        return "A", 0.0
+    ratio = res["longest_px"] / (block_w_px if res["longest_axis"] == "x" else block_h_px)
+    return ("B" if ratio <= 1 / 3 else "C"), ratio
 
 
 def run_tests():
@@ -102,6 +122,18 @@ def run_tests():
     for c in np.random.default_rng(1).integers(25, 215, 15):
         rough[44:46, c:c + 2] = True; rough[55:57, c:c + 2] = True
     assert L(rough, spur_px=12) < L(rough, spur_px=0) and near(L(rough, spur_px=12), 199, 3), "spur pruning"
+
+    T = lambda m: crack_type(crack_length_mm(m, 1.0, min_area_px=1), m.shape[1], m.shape[0])[0]
+    assert T(blank()) == "A", "no crack -> A"
+    m = np.zeros((100, 400), bool); m[50, 10:61] = True     # 50 px along x of a 400 px side: 1/8
+    assert T(m) == "B", "short crack along the long side -> B"
+    m = np.zeros((100, 400), bool); m[25:76, 200] = True    # 50 px along y of a 100 px side: 1/2
+    assert T(m) == "C", "same length along the short side -> C"
+    m = np.zeros((300, 300), bool); m[150, 10:111] = True   # exactly 1/3 -> B (rule is <= 1/3)
+    assert T(m) == "B", "exactly 1/3 -> B"
+    m = np.zeros((300, 300), bool); m[150, 10:111] = True; m[20, 10:71] = True
+    r = crack_length_mm(m, 1.0, min_area_px=1)
+    assert near(r["longest_px"], 100, 2) and near(r["length_px"], 160, 2), "longest is one crack, not the total"
 
     print("selftest: ALL PASS")
 

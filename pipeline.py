@@ -2,7 +2,7 @@
 pipeline.py - one capture -> 3 blocks -> dimensions + weight + crack length + grade per block.
 
     detect + crop (block_detect) -> L/W/H (dimensions.measure) -> weight (loadcell) -> crack U-Net on each crop
-    (infer) -> crack length on the block interior (crack_length) -> grade classifier on each crop
+    (infer) -> crack length + rule Type on the block interior (crack_length) -> Type classifier on each whole crop
     (evaluation/designs.py, default D1 = trade-off winner) -> overlay window + saved record
     grade: Reject when the L/W/H or weight tolerance check fails, else the classifier's A/B/C.
 
@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from block_detect import detect_blocks, draw_overlay
-from crack_length import crack_length_mm
+from crack_length import crack_length_mm, crack_type
 from dimensions import draw as draw_dims, draw_side, load_calib, measure, side_height, undistort
 from infer import predict_tiled
 
@@ -31,8 +31,10 @@ from infer import predict_tiled
 def run(off, model, predict_fn, calib, scale_ref=None, nominal=None, tol=None, thresh=0.5, side=None, side_model=None, weights=None, nominal_g=None, tol_g=None, classify=None, **det_kw):
     """off = top-camera frame (BGR). Returns measure()-style dict + per-block crack fields, "dims", "timings".
     weights: loadcell.read_weights() dict, read at capture time -> weight_g per block, tolerance fail when
-    |weight_g - nominal_g| > tol_g. classify: image (BGR) -> "A"|"B"|"C" (designs.load), run on patches of the block
-    interior (grade_patches); grade = "Reject" when the tolerance check failed, else the worst patch. Crack model and classifier only run when status == "ok"."""
+    |weight_g - nominal_g| > tol_g. classify: image (BGR) -> "A"|"B"|"C" (designs.load), run on the whole block
+    crop; grade = "Reject" when the tolerance check failed, else the classifier's Type. crack_type / crack_ratio: the
+    Type by the 1/3 rule from the measured longest crack (crack_length.crack_type), kept next to the classifier's
+    Type to validate it. Crack model and classifier only run when status == "ok"."""
     t0 = time.perf_counter()
     res = dict(status="no_scale")
     if scale_ref or "mm_per_px_bed" in calib:
@@ -63,36 +65,17 @@ def run(off, model, predict_fn, calib, scale_ref=None, nominal=None, tol=None, t
         c = crack_length_mm(b["mask"], mpp or 1.0, valid_region=b["interior"])
         b.update(crack_mm=c["length_mm"] if mpp else None, crack_px=c["length_px"], crack_pieces=c["n_pieces"],
                  crack_mm_per_px=mpp)
+        b["crack_type"], b["crack_ratio"] = crack_type(c, b["crop"].shape[1], b["crop"].shape[0])   # crop = block box
         res["timings"][f"crack_{b['label']}_s"] = round(time.perf_counter() - t, 3)
         if classify:   # tolerance is final here: add_weights ran before this loop
             t = time.perf_counter()
-            b["class_grade"], b["grade_patches"] = grade_patches(classify, b["crop"], b["interior"])
+            b["class_grade"] = classify(b["crop"])   # whole block: the 1/3 rule needs the block in view
             b["grade"] = "Reject" if b.get("tolerance") == "fail" else b["class_grade"]
             res["timings"][f"grade_{b['label']}_s"] = round(time.perf_counter() - t, 3)
     if res["dims"] and not all(Z and b.get("H_mm") for b in res["blocks"]):
         res["warnings"].append("crack mm uses the bed scale (no camera height or block height): reads too long")
     return res
 
-
-def grade_patches(classify, crop, interior, patch=330):
-    """Most common grade over square grayscale patches of the block interior, half-overlapping, a tie goes to the
-    worse grade -> (grade, {grade: count}).
-    The classifier was trained on 330 px grayscale close-ups of concrete surface, not on whole colour blocks with
-    edges and background: a whole crop squashed to 224 px came out B/C on clean Grade A blocks, patches came out A.
-    Worst patch wins was tried too: 2 of 3 clean Grade A blocks came out B (a few B patches on speckles and bevels).
-    ponytail: majority vote and patch size in px (camera dependent), both untested on cracked blocks from the rig;
-    a crack covering few patches can be outvoted. Retrain on rig patches, then revisit the vote."""
-    ys, xs = np.nonzero(interior)
-    g = cv2.cvtColor(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-    h, w = g.shape[:2]
-    s = min(patch, h, w)
-    starts = lambda n: sorted({*range(0, n - s + 1, s // 2), n - s})       # last patch flush with the far edge
-    counts = {}
-    for y in starts(h):
-        for x in starts(w):
-            c = classify(g[y:y + s, x:x + s])
-            counts[c] = counts.get(c, 0) + 1
-    return max(counts, key=lambda c: (counts[c], c)), counts          # "A" < "B" < "C": a tie goes to the worse
 
 
 def add_weights(res, weights, nominal_g=None, tol_g=None):
@@ -177,7 +160,7 @@ def save(res, off, out, meta):
     cv2.imwrite(f"{d}/overlay.png", draw(res))
     cv2.imwrite(f"{d}/table.png", draw_table(res))
     keep = ("label", "L_mm", "W_mm", "H_mm", "H_source", "side_px", "fill", "tolerance", "reasons",
-            "crack_mm", "crack_px", "crack_pieces", "crack_mm_per_px", "weight_g", "class_grade", "grade_patches", "grade")
+            "crack_mm", "crack_px", "crack_pieces", "crack_mm_per_px", "weight_g", "crack_type", "crack_ratio", "class_grade", "grade")
     blocks = []
     for b in res["blocks"]:
         cv2.imwrite(f"{d}/{b['label']}_crop.png", b["crop"])
@@ -257,15 +240,11 @@ def selftest():
     r = run(img, yolo, dark, dict(mm_per_px_bed=0.5), weights=w, nominal_g=1000, tol_g=50, classify=lambda c: "B")
     assert [b["grade"] for b in r["blocks"]] == ["B", "Reject", "B"]  # weight fail overrides the classifier
     assert r["blocks"][1]["class_grade"] == "B" and draw_table(r).shape[1] >= 900 and draw(r).shape == img.shape
-    crop, inner = np.zeros((700, 400, 3), np.uint8), np.zeros((700, 400), bool)
-    inner[50:650, 50:350] = True
-    crop[600:640, 300:340] = 255                                     # one bright spot in the bottom-right corner
     seen = []
-    worst = lambda p: seen.append(p.shape) or ("C" if p.max() else "A")
-    assert grade_patches(worst, crop, inner, patch=200) == ("A", {"A": 9, "C": 1})   # 10 patches, majority A
-    flip = iter("AB" * 5)                                             # 10 patches, 5 A and 5 B: tie -> worse
-    assert grade_patches(lambda p: next(flip), crop, inner, patch=200) == ("B", {"A": 5, "B": 5})
-    assert all(sh == (200, 200, 3) for sh in seen)                   # square, gray as 3 channels, edge patch reached
+    r = run(img, yolo, dark, dict(mm_per_px_bed=0.5), classify=lambda c: seen.append(c.shape) or "A")
+    assert seen == [b["crop"].shape for b in r["blocks"]]               # one call per block, on the whole crop
+    assert [b["crack_type"] for b in r["blocks"]] == ["A", "C", "A"]      # 200 px crack on a 300 px block: > 1/3
+    assert 0.6 < r["blocks"][1]["crack_ratio"] < 0.7
     r = run(img, FakeYOLO(boxes[:2]), dark, {}, weights=w)            # wrong count: no crash
     assert r["status"] == "wrong_count"
 
