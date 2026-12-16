@@ -9,6 +9,9 @@ ablation.py - the Ablation of each Design Alternative against its own Base Model
 Colab (GPU), 8 rows x 3 seeds x (CICS + rig), about 5 h on a T4. Split it over sessions with --designs:
     python evaluation/ablation.py train --cics dataset --rig rig_split --designs d1
     python evaluation/ablation.py train --cics dataset --rig rig_split --designs d2 d3
+No rig split yet? Train stage 1 now, stage 2 later from the saved CICS weights (no CICS retraining):
+    python evaluation/ablation.py train --stage cics --designs d1
+    python evaluation/ablation.py train --stage rig --rig rig_split            # later, once rig_split exists
 Rig laptop (inference time must be measured on the rig CPU), copy models_ablation*/ over first:
     python evaluation/ablation.py evaluate --cics dataset --rig rig_split
     python evaluation/ablation.py summary          # -> results/ablation/summary.csv + Acceptance Gate verdict
@@ -45,18 +48,28 @@ def rows(families):
     return [d for d in ROWS if d[:2] in families]
 
 
-def train_all(cics, rig, epochs=30, families=designs.DESIGNS):
+def train_all(cics, rig, epochs=30, families=designs.DESIGNS, stage="both"):
+    """stage: cics, rig (fine-tune from the saved CICS weights) or both."""
     import train
+    if stage != "cics" and not os.path.isdir(os.path.join(rig, "train")):
+        raise SystemExit(f"{rig}/train not found: build the rig split first (evaluation/README.md step 7) "
+                         "or use --stage cics")
     for seed in SEEDS:
         for d in rows(families):
-            first = train.run(d, cics, epochs, out=models_dir("cics", seed), results=results_dir("cics", seed), seed=seed)
-            train.run(d, rig, epochs, out=models_dir("rig", seed), results=results_dir("rig", seed), seed=seed,
-                      init=first["weights"], lr=1e-4)
+            first = designs.weights_path(d, models_dir("cics", seed))
+            if stage != "rig":
+                train.run(d, cics, epochs, out=models_dir("cics", seed), results=results_dir("cics", seed), seed=seed)
+            if stage != "cics":
+                train.run(d, rig, epochs, out=models_dir("rig", seed), results=results_dir("rig", seed), seed=seed,
+                          init=first, lr=1e-4)
 
 
 def evaluate_all(cics, rig, families=designs.DESIGNS):
     """One fresh process per model and test set (as evaluate.py --runs 1), so memory is per model."""
     for stage, data in (("cics", cics), ("rig", rig)):
+        if not os.path.isdir(os.path.join(data, "test")):
+            print(f"skip {stage}: {data}/test not found")
+            continue
         for seed in SEEDS:
             for d in rows(families):
                 subprocess.run([sys.executable, os.path.join(HERE, "evaluate.py"), "--design", d, "--data", data,
@@ -171,6 +184,7 @@ if __name__ == "__main__":
     ap.add_argument("--cics", default="dataset", help="CICS split: train/val/test/{A,B,C}/")
     ap.add_argument("--rig", default="rig_split", help="rig-crop split: train/val/test/{A,B,C}/")
     ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--stage", choices=("both", "cics", "rig"), default="both", help="train: which training stage")
     ap.add_argument("--designs", nargs="+", choices=designs.DESIGNS, default=list(designs.DESIGNS),
                     help="train/evaluate only these design families (split the Colab time)")
     ap.add_argument("--selftest", action="store_true")
@@ -178,7 +192,7 @@ if __name__ == "__main__":
     if a.selftest:
         selftest()
     elif a.step == "train":
-        train_all(a.cics, a.rig, a.epochs, a.designs)
+        train_all(a.cics, a.rig, a.epochs, a.designs, a.stage)
     elif a.step == "evaluate":
         evaluate_all(a.cics, a.rig, a.designs)
     elif a.step == "summary":

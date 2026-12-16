@@ -49,6 +49,8 @@ python evaluation/ablation.py evaluate --cics dataset --rig rig_split   # rig la
 python evaluation/ablation.py summary                                   # results/ablation/summary.csv + gate per design
 ```
 
+No rig split yet? Train `--stage cics` now. Run `--stage rig --rig rig_split` later: it fine-tunes the saved CICS weights, so CICS is not retrained. `evaluate` skips a test set that does not exist.
+
 Why these three:
 1. **Same weight class.** All are lightweight, 5–12M parameters, and all ran within about 1.5× of each other on real crops. A heavy model such as ResNet50 (25.6M, about 4× slower) was left out, because it would lose speed and memory by default.
 2. **Different architecture families.** Each one was designed with a different goal, so each has a likely strength.
