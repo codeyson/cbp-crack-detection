@@ -23,7 +23,7 @@ Three blocks are placed on the rig at a time. Then:
 5. **Find cracks.** A crack model (U-Net) marks every crack pixel on each block. The software then measures the total crack length in millimetres.
 6. **Grade the block.**
    - If the size or weight is outside the allowed tolerance, the block is **rejected**.
-   - Otherwise, an image classifier (D1, MobileNetV3) looks at the block crop and decides **Grade A, B or C**.
+   - Otherwise, an image classifier (D1, MSA-MobileNet) looks at the block crop and decides **Grade A, B or C**.
      Chipped, spalled or shattered blocks are **Grade C**. The crack length is reported next to it.
 
 ## Current status

@@ -6,13 +6,32 @@ Each design is a deep-learning image classifier. It takes one block crop and out
 
 | Design | Model | Size | Architecture family | Built for |
 |---|---|---|---|---|
-| D1 | MobileNetV3-Large | 4.2M params, 224 px | Depthwise-separable, NAS-designed | Speed on mobile CPUs |
+| D1 | **MSA-MobileNet** (Proposed Design) | 4.26M params, 224 px | MobileNetV3-Large + Crack Spatial Attention + Multi-Scale Fusion Head | Thin cracks and crack extent (the 1/3 rule) at MobileNet speed |
 | D2 | EfficientNet-B0, slim | 2.9M params, 160 px | Compound-scaled MBConv; stage 7 and the 1280-channel head removed | Speed and memory |
 | D3 | ResNet18, slim | 2.8M params, 224 px | Residual blocks; last stage (layer4) removed | Speed and memory |
 
 Params are with the 3-class head. D2 and D3 were slimmed to compete with D1 on inference time and memory. Each design's input size is the largest that keeps it about as fast as D1 on the rig CPU (untrained, real crops): D1 23.2 ms, D2 24.5 ms, D3 22.8 ms. The full D2/D3 at 192 px were also tried: slower (29.5 / 25.0 ms) and not consistently more accurate. See `designs.py`.
 
 All three start from ImageNet weights and are fine-tuned on our crops (transfer learning). The code is in [designs.py](designs.py).
+
+## D1, the Proposed Design: MSA-MobileNet
+
+D1 is our own design ([ADR 0001](../docs/adr/0001-proposed-design-msa-mobilenet.md), terms in [CONTEXT.md](../CONTEXT.md)). The 1/3 crack rule needs two things: fine detail, to see whether a thin crack exists, and global extent, to see how long it is against the block. Plain MobileNetV3 classifies only from its last 7x7 feature map, where thin cracks are mostly gone. Most of its test errors were Type C predicted as B: 14 of 81 C crops. MSA-MobileNet splits MobileNetV3-Large at the 28x28 x 40-channel stage (`features[:7]`) and adds two parts:
+
+- **Crack Spatial Attention.** A 7x7 conv over the channel mean and max scores every location of the 28x28 map, and the map is multiplied by `2·sigmoid(score)` before it goes deeper. This is the CBAM spatial branch. It lets crack pixels through and damps surface texture and dust.
+- **Multi-Scale Fusion Head.** The classifier reads `[late 960-ch average, early 40-ch max]` instead of the late features only. It uses max rather than mean because a thin crack covers few pixels and a mean would dilute it.
+
+Both parts are zero-initialised, so at epoch 0 MSA-MobileNet gives exactly the pretrained MobileNetV3's output (checked by `ablation.py --selftest`). They add 0.05M parameters and no measurable CPU time.
+
+### Ablation and Acceptance Gate
+
+`ablation.py` trains 4 models with 3 seeds (0, 1, 2) through both stages, CICS then rig fine-tune: A0 plain MobileNetV3 (Base Model), A1 attention only, A2 fusion only, and D1 with both. It reports mean ± SD for misclassification, Type C recall and inference time. D1 is kept only if, on the CICS test set, its mean misclassification is no worse than A0 and its inference time is at most 1.2 × A0. If it fails, up to 3 Variants are tried (`designs.TAP`), picked on validation accuracy, never test, and all are reported. Ablation results stay in `results/ablation/` and never enter the trade-off.
+
+```bash
+python evaluation/ablation.py train --cics dataset --rig rig_split      # Colab GPU (train_designs.ipynb)
+python evaluation/ablation.py evaluate --cics dataset --rig rig_split   # rig laptop: inference time on the rig CPU
+python evaluation/ablation.py summary                                   # results/ablation/summary.csv + gate verdict
+```
 
 Why these three:
 1. **Same weight class.** All are lightweight, 5–12M parameters, and all ran within about 1.5× of each other on real crops. A heavy model such as ResNet50 (25.6M, about 4× slower) was left out, because it would lose speed and memory by default.
@@ -124,7 +143,7 @@ Types follow the revised criteria: **A** no visible crack, **B** longest crack �
 8. Stage 2 fine-tune (after step 9), per design, from its stage 1 weights. Rig sets are small, so the laptop CPU is enough:
 
    ```bash
-   python evaluation/train.py --design d1 --data rig_split --init models/d1_mobilenet_v3_large.pth --out models_rig --lr 1e-4
+   python evaluation/train.py --design d1 --data rig_split --init models/d1_msa_mobilenet.pth --out models_rig --lr 1e-4
    ```
 
    Repeat for `d2` (`models/d2_efficientnet_b0.pth`) and `d3` (`models/d3_resnet18.pth`). Fine-tune time goes to `results/finetune/training_time.csv`. Evaluate on the rig test set in step 11 with `--data rig_split --weights models_rig/<file>.pth`.

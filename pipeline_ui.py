@@ -422,7 +422,7 @@ def main():
     ap.add_argument("--weights", default="models/best.pt", help="YOLO block detector")
     ap.add_argument("--ckpt", default="models/unet_efficientnet-b0_best.pth", help="crack U-Net checkpoint")
     ap.add_argument("--backbone", default="efficientnet-b0")
-    ap.add_argument("--design", default="d1", choices=("d1", "d2", "d3", "none"))
+    ap.add_argument("--design", default="d1", choices=("d1", "d2", "d3", "a0", "a1", "a2", "none"))
     ap.add_argument("--calib", default="calib.json")
     ap.add_argument("--scale_ref", type=float, help="ArUco marker black-square side in mm (measured)")
     ap.add_argument("--nominal", help="L,W,H mm (from the standard)")

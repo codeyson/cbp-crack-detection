@@ -14,8 +14,8 @@ REPO = "https://github.com/codeyson/cbp-crack-detection/releases/download"
 FILES = [("models-v1", "best.pt"),                          # block detector (default)
          ("models-v1", "unet_efficientnet-b0_best.pth"),    # crack U-Net
          ("models-v1", "height_detection.pt"),              # side-camera height detector
-         ("designs-v1", "d1_mobilenet_v3_large.pth"),       # evaluation designs (evaluation/README.md)
-         ("designs-v1", "d2_efficientnet_b0.pth"),
+         ("designs-v1", "d1_mobilenet_v3_large.pth", "a0_mobilenet_v3_large.pth"),  # plain MobileNetV3 = Ablation A0
+         ("designs-v1", "d2_efficientnet_b0.pth"),   # evaluation designs (evaluation/README.md); D1 not released yet
          ("designs-v1", "d3_resnet18.pth")]
 TEST = ("designs-v1", "dataset_test.zip")                   # -> dataset/test/{A,B,C}/, for evaluation/evaluate.py
 
@@ -27,8 +27,8 @@ def get(tag, name, path):
 
 
 os.makedirs("models", exist_ok=True)
-for tag, name in FILES:
-    path = os.path.join("models", name)
+for tag, name, *local in FILES:   # local: saved under another name
+    path = os.path.join("models", local[0] if local else name)
     if os.path.exists(path):
         print(f"have  {path}")
     else:

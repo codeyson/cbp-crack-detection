@@ -43,7 +43,7 @@ from radon.raw import analyze
 from sklearn.metrics import accuracy_score, confusion_matrix
 
 import designs
-from designs import DESIGNS
+from designs import ALL, DESIGNS
 from make_split import EXT
 from train import HERE, append_row
 
@@ -95,7 +95,7 @@ def evaluate(design, data="dataset", weights=None, img_dir=None, cycles=1, warmu
                 y_pred.append(pred)
 
     mi = maintainability(design)
-    row = dict(design=design, model=DESIGNS[design], n_images=len(items), cycles=cycles,
+    row = dict(design=design, model=ALL[design], n_images=len(items), cycles=cycles,
                misclassification_pct=round((1 - accuracy_score(y_true, y_pred)) * 100, 2) if y_true else "",
                inference_mean_s=round(statistics.mean(times), 5), inference_std_s=round(statistics.pstdev(times), 5),
                memory_mean_pct=round(statistics.mean(mems), 3), memory_max_pct=round(max(mems), 3),
@@ -153,7 +153,7 @@ def selftest():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--design", choices=DESIGNS)
+    ap.add_argument("--design", choices=ALL)
     ap.add_argument("--data", default="dataset", help="needs dataset/test/{A,B,C}/")
     ap.add_argument("--weights", help="default: the design's file in models/")
     ap.add_argument("--img_dir", help="any block crops: no labels, untrained model, speed/memory only")
