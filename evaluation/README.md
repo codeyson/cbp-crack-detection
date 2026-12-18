@@ -18,7 +18,7 @@ All three start from ImageNet weights and are fine-tuned on our crops (transfer 
 
 All three Design Alternatives are our own designs ([ADR 0002](../docs/adr/0002-three-own-designs.md), terms in [CONTEXT.md](../CONTEXT.md)). Each one is a pretrained Base Model plus a crack-specific modification. The trade-off picks the **Selected Design**. D1 is the hypothesized Selected Design, but the result is whatever the trade-off says.
 
-Every modification serves the 1/3 crack rule, which needs fine detail (is there a thin crack?) and extent (how long is it against the block side?). The Base Models lose thin cracks in their last, coarse feature maps. Most plain-MobileNetV3 test errors were Type C predicted as B: 14 of 81 C crops.
+Every modification serves the 1/3 crack rule, which needs fine detail (is there a thin crack?) and extent (how long is it against the block side?). The Base Models lose thin cracks in their last, coarse feature maps.
 
 - **D1 MSA-MobileNet.** The model is split at the 28x28 x 40-channel stage (`designs.TAP`).
   - *Crack Spatial Attention* (CBAM spatial branch): a 7x7 conv over the channel mean and max multiplies every location by `2·sigmoid(score)` before it goes deeper.
@@ -34,18 +34,18 @@ Every modification is zero-initialised, so at epoch 0 each design gives exactly 
 
 ### Ablation and Acceptance Gate
 
-`ablation.py` trains every design and its Base Model with 3 seeds (0, 1, 2) through both stages, CICS then rig fine-tune. Rows:
+`ablation.py` trains every design and its Base Model with 3 seeds (0, 1, 2) through both stages: pre-train on CICS (crack / no crack), then fine-tune on rig crops (Type A/B/C). Rows:
 
 - D1: `d1_base`, `d1_att` (attention only), `d1_fuse` (fusion only), `d1`
 - D2: `d2_base`, `d2`
 - D3: `d3_base`, `d3`
 
-It reports mean ± SD for misclassification, Type C recall and inference time. A design is kept only if, on the CICS test set, its mean misclassification is no worse than its own Base Model's and its inference time is at most 1.2× its base. If a design fails, up to 3 Variants are tried (`designs.TAP`, `CA_AT`, `FPN_WIDTH`). The Variant is picked on validation accuracy, never test, and all are reported. Every design gets the same budget. Ablation results stay in `results/ablation/` and never enter the trade-off.
+It reports mean ± SD for misclassification, Type C recall and inference time. A design is kept only if, on the rig test set (Type A/B/C), its mean misclassification is no worse than its own Base Model's and its inference time is at most 1.2× its base. If a design fails, up to 3 Variants are tried (`designs.TAP`, `CA_AT`, `FPN_WIDTH`). The Variant is picked on validation accuracy, never test, and all are reported. Every design gets the same budget. Ablation results stay in `results/ablation/` and never enter the trade-off.
 
 ```bash
-python evaluation/ablation.py train --cics dataset --rig rig_split --designs d1      # Colab GPU, ~2.5 h
-python evaluation/ablation.py train --cics dataset --rig rig_split --designs d2 d3   # Colab GPU, ~2.5 h
-python evaluation/ablation.py evaluate --cics dataset --rig rig_split   # rig laptop: inference time on the rig CPU
+python evaluation/ablation.py train --cics dataset_crack --rig rig_split --designs d1      # Colab GPU, ~2.5 h
+python evaluation/ablation.py train --cics dataset_crack --rig rig_split --designs d2 d3   # Colab GPU, ~2.5 h
+python evaluation/ablation.py evaluate --cics dataset_crack --rig rig_split   # rig laptop: inference time on the rig CPU
 python evaluation/ablation.py summary                                   # results/ablation/summary.csv + gate per design
 ```
 
@@ -130,21 +130,20 @@ Run all commands from the repo folder, with the venv active.
 
 ### Part B: Build the dataset
 
-Types follow the revised criteria: **A** no visible crack, **B** longest crack ≤ 1/3 of the block dimension it runs along, **C** longer (`crack_length.crack_type`). Training has two stages, both 3-class:
+Types follow the revised criteria: **A** no visible crack, **B** longest crack ≤ 1/3 of the block dimension it runs along, **C** longer (`crack_length.crack_type`). Training has two stages ([ADR 0003](../docs/adr/0003-stage-1-crack-no-crack.md)):
 
-- **Stage 1, pre-train on CICS** (public, 330 px grayscale tiles; the tile stands in for the block, so labels are a proxy).
-- **Stage 2, fine-tune and test on rig crops of whole blocks**, labelled by the rule. The test result for the paper comes from stage 2.
+- **Stage 1, pre-train on CICS** (public, 330 px grayscale tiles): two classes, crack / no crack. The model learns what a crack looks like. A tile is a close-up with no block side, so it has no Type.
+- **Stage 2, fine-tune and test on rig crops of whole blocks**: three classes, Type A/B/C, from crack lengths measured by hand. Only the output layer is new. The test result for the paper comes from stage 2.
 
 5. Get the A/B/C criteria validated by the expert and adviser. **Do this before labeling.** Changing them later means relabeling everything.
-6. Stage 1 data. Split CICS by photo (rotated, flipped, resized and re-saved copies are grouped by perceptual hash and stay in one split; val and test keep one image per photo), then relabel B/C by the measured longest crack. Each command ends with a leak check that must say `leaks: 0 ... 0`:
+6. Stage 1 data. Split CICS by photo (rotated, flipped, resized and re-saved copies are grouped by perceptual hash and stay in one split; val and test keep one image per photo), then merge its folders into crack / no crack. The split and the check end with a leak check that must say `leaks: 0 ... 0`:
 
    ```bash
    python evaluation/make_split.py raw dataset_clean
-   python evaluation/relabel.py dataset_clean dataset_rule
-   python evaluation/make_split.py --check dataset_rule
+   python evaluation/relabel.py dataset_clean dataset_crack
+   python evaluation/make_split.py --check dataset_crack
    ```
 
-   `dataset_rule/labels.csv` lists every photo with its measured ratio. CICS cracked photos where the U-Net finds no crack are left out; CICS no-crack photos where it finds one stay A and are marked `check`.
 7. Stage 2 data. Capture blocks on the rig, each block once per pose. Aim for **at least 100 blocks per Type**, under the final camera and lighting:
 
    ```bash
@@ -152,28 +151,24 @@ Types follow the revised criteria: **A** no visible crack, **B** longest crack �
    python evaluation/relabel.py --suggest captures raw_rig
    ```
 
-   `--suggest` sorts the `*_crop.png` files into `raw_rig/A|B|C` by the rule. **Check every crop by eye** and move wrong ones; two people when possible. Then split: `python evaluation/make_split.py raw_rig rig_split`.
+   `--suggest` sorts the `*_crop.png` files into `raw_rig/A|B|C` by the rule. The U-Net measures cracks too short, so a real C often lands in B: **measure every crack by hand** and move wrong ones; two people when possible. Then split: `python evaluation/make_split.py raw_rig rig_split`.
 
    From now on, **never use any `test` folder for anything except step 11.**
 
 ### Part C: Final evaluation
 
-8. Stage 2 fine-tune (after step 9), per design, from its stage 1 weights. Rig sets are small, so the laptop CPU is enough:
+8. Stage 1 pre-train in Colab: zip the data, upload `dataset_crack.zip` to Google Drive, open `evaluation/train_designs.ipynb` on a T4 and follow it. It trains every design and its Base Model with the same settings and saves `ablation_crack_*.zip` to Drive.
 
    ```bash
-   python evaluation/train.py --design d1 --data rig_split --init models/d1_msa_mobilenet.pth --out models_rig --lr 1e-4
+   python -c "import shutil; shutil.make_archive('dataset_crack', 'zip', '.', 'dataset_crack')"
+   ```
+9. Stage 2 fine-tune on the rig crops: run the notebook again with STAGE `"rig"`, or on the laptop, after unzipping the stage 1 zips in the repo folder:
+
+   ```bash
+   python evaluation/ablation.py train --stage rig --rig rig_split
    ```
 
-   Repeat for `d2` (`models/d2_ca_efficientnet.pth`) and `d3` (`models/d3_fpn_resnet.pth`). Fine-tune time goes to `results/finetune/training_time.csv`. Evaluate on the rig test set in step 11 with `--data rig_split --weights models_rig/<file>.pth`.
-9. Stage 1 train in Colab:
-   - Zip `dataset_rule` as `dataset/...` (the notebook expects that folder name) and upload `dataset.zip` to Google Drive at `MyDrive/cbp/dataset.zip`. One zip uploads much faster than thousands of files:
-
-     ```bash
-     python -c "import os, zipfile; z = zipfile.ZipFile('dataset.zip', 'w'); [z.write(os.path.join(d, f), os.path.join('dataset', os.path.relpath(os.path.join(d, f), 'dataset_rule'))) for d, _, fs in os.walk('dataset_rule') for f in fs]; z.close()"
-     ```
-   - Open `evaluation/train_designs.ipynb` in Colab and pick the T4 GPU.
-   - Run all cells. It trains D1, D2 and D3 with the same settings.
-   - It downloads `designs_out.zip`, which holds the weights and `training_time.csv`. This is the **final** training time.
+   The trade-off uses the seed 0 models in `models_ablation/rig/seed0/`. Training time is the sum of both stages (`results/ablation/{cics,rig}/seed0/training_time.csv`, same GPU type).
 10. Set up the MiniPC, the computer that runs the rig. Do this once:
     - Install Python 3.11 and git.
     - Clone the repo, create the venv, and install everything (same steps as the root README):
@@ -183,14 +178,14 @@ Types follow the revised criteria: **A** no visible crack, **B** longest crack �
     ```
 
     - Run `python download_models.py`. It fetches the 3 design weights into `models/` and the test split into `dataset/test` (GitHub Release `designs-v1`). `evaluation/results/training_time.csv` is in git.
-    - After a new training run instead: unzip `designs_out.zip` in the repo folder, copy `dataset/test` over, commit the new `training_time.csv`, and upload the 3 `.pth` files and `dataset_test.zip` (`python -c "import shutil; shutil.make_archive('dataset_test', 'zip', '.', 'dataset/test')"`) to a new Release, then change `designs-v1` in `download_models.py`.
+    - Until new weights are released, copy `models_ablation/rig/` and `rig_split/` over from the laptop instead: the `designs-v1` weights were trained on the old labels.
 11. On the MiniPC, plug in the power, close other apps, and run each design. These are the **final** misclassification, inference time and memory values:
 
     ```bash
-    python evaluation/evaluate.py --design d1
+    python evaluation/evaluate.py --design d1 --data rig_split --weights models_ablation/rig/seed0/d1_msa_mobilenet.pth
     ```
 
-    Repeat with `--design d2` and `--design d3`. Run step 12 on the MiniPC, or copy `evaluation/results/` back to the laptop first.
+    Repeat with `--design d2` (`d2_ca_efficientnet.pth`) and `--design d3` (`d3_fpn_resnet.pth`). Run step 12 on the MiniPC, or copy `evaluation/results/` back to the laptop first.
 12. Run the trade-off analysis for Chapter 4. It prints the table with the winner per constraint and saves the charts. Run it again whenever the results or `constraints.json` change:
 
     ```bash

@@ -22,4 +22,7 @@ __pycache__/
 /raw_rig
 /rig_split
 /models_rig
+/models_ablation*
 /dataset_rule.zip
+/dataset_crack
+/dataset_crack.zip

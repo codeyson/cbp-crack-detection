@@ -28,9 +28,9 @@ D2 160 px 24.5 ms, D3 224 px 22.8 ms; full D2/D3 at 192 px were slower, 29.5 / 2
 Ablation rows (ablation.py): d1_base, d1_att, d1_fuse, d1 | d2_base, d2 | d3_base, d3. Base Models are not in the
 trade-off.
 
-    train("d1", "dataset", epochs=30, out="models")   # dataset/{train,val}/{A,B,C}/*.png, input size IMGSZ["d1"]
-    train("d1", "rig_split", epochs=30, out="models_rig", lr=1e-4, init="models/d1_msa_mobilenet.pth")  # fine-tune
-    predict = load("d1", "models/d1_msa_mobilenet.pth")
+    train("d1", "dataset_crack", epochs=30, out="models")   # stage 1, CICS {train,val}/{crack,no_crack}/
+    train("d1", "rig_split", epochs=30, out="models_rig", lr=1e-4, init="models/d1_msa_mobilenet.pth")  # stage 2, A/B/C
+    predict = load("d1", "models_rig/d1_msa_mobilenet.pth")
     predict(cv2.imread("crop.png"))                               # -> "A"
 
 Maintainability of a design = this file + the part of its torchvision architecture file it uses (see source_code()).
@@ -181,7 +181,8 @@ def weights_path(design, out="models"):
 
 
 def train(design, data_dir, epochs=30, imgsz=None, out="models", batch=32, lr=1e-3, seed=0, pretrained=True, init=None):
-    """init: weights of an earlier train() run to start from (fine-tune CICS -> rig) instead of ImageNet."""
+    """init: weights of an earlier train() run to start from (fine-tune CICS -> rig) instead of ImageNet. If its classes
+    differ from the data's (crack/no_crack -> A/B/C), the output layer starts fresh."""
     imgsz = imgsz or IMGSZ[design]
     torch.manual_seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -196,8 +197,10 @@ def train(design, data_dir, epochs=30, imgsz=None, out="models", batch=32, lr=1e
     model = build(design, len(train_ds.classes), pretrained and not init).to(device)
     if init:
         ckpt = torch.load(init, map_location=device)
-        assert ckpt["classes"] == train_ds.classes, f"{init} has classes {ckpt['classes']}, data has {train_ds.classes}"
-        model.load_state_dict(ckpt["state_dict"])
+        sd, new = ckpt["state_dict"], model.state_dict()
+        if ckpt["classes"] != train_ds.classes:   # CICS crack/no_crack -> rig A/B/C: new output layer, keep the rest
+            sd.update({k: new[k] for k in list(new)[-2:]})   # the output layer (weight, bias) is last in every design
+        model.load_state_dict(sd)
     opt = torch.optim.Adam(model.parameters(), lr)
     loss_fn = nn.CrossEntropyLoss()
     path, best = weights_path(design, out), -1.0
@@ -221,12 +224,11 @@ def train(design, data_dir, epochs=30, imgsz=None, out="models", batch=32, lr=1e
 
 def load(design, weights=None, imgsz=None):
     """weights=None: untrained model, only for timing/memory before the dataset exists."""
-    classes, imgsz = ["A", "B", "C"], imgsz or IMGSZ[design]
+    ckpt = torch.load(weights, map_location="cpu") if weights else dict(classes=["A", "B", "C"], imgsz=imgsz or IMGSZ[design])
+    classes, imgsz = ckpt["classes"], ckpt["imgsz"]
     model = build(design, len(classes), pretrained=False)
     if weights:
-        ckpt = torch.load(weights, map_location="cpu")
         model.load_state_dict(ckpt["state_dict"])
-        classes, imgsz = ckpt["classes"], ckpt["imgsz"]
     model.eval()
     mean, std = torch.tensor(MEAN).view(3, 1, 1), torch.tensor(STD).view(3, 1, 1)
 

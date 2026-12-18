@@ -4,22 +4,23 @@ ablation.py - the Ablation of each Design Alternative against its own Base Model
     D1  d1_base MobileNetV3-Large   d1_att + Crack Spatial Attention   d1_fuse + Multi-Scale Fusion Head   d1 both
     D2  d2_base slim EfficientNet-B0                                    d2 + Coordinate Attention
     D3  d3_base slim ResNet18                                           d3 + Feature Pyramid Head
-    3 seeds each (0, 1, 2), both training stages (CICS, then fine-tune on rig crops), same settings as train.py.
+    3 seeds each (0, 1, 2), both training stages, same settings as train.py:
+      cics  pre-train on CICS, crack / no_crack      rig  fine-tune on rig crops, Type A/B/C (docs/adr/0003)
 
 Colab (GPU), 8 rows x 3 seeds x (CICS + rig), about 5 h on a T4. Split it over sessions with --designs:
-    python evaluation/ablation.py train --cics dataset --rig rig_split --designs d1
-    python evaluation/ablation.py train --cics dataset --rig rig_split --designs d2 d3
+    python evaluation/ablation.py train --cics dataset_crack --rig rig_split --designs d1
+    python evaluation/ablation.py train --cics dataset_crack --rig rig_split --designs d2 d3
 No rig split yet? Train stage 1 now, stage 2 later from the saved CICS weights (no CICS retraining):
     python evaluation/ablation.py train --stage cics --designs d1
     python evaluation/ablation.py train --stage rig --rig rig_split            # later, once rig_split exists
 Rig laptop (inference time must be measured on the rig CPU), copy models_ablation*/ over first:
-    python evaluation/ablation.py evaluate --cics dataset --rig rig_split
+    python evaluation/ablation.py evaluate --cics dataset_crack --rig rig_split
     python evaluation/ablation.py summary          # -> results/ablation/summary.csv + Acceptance Gate verdict
     python evaluation/ablation.py --selftest
 
-Acceptance Gate per design (CICS test set, means over seeds): dX misclassification <= dX_base, inference time
-<= 1.2 x dX_base.
-Rig-test results are reported, never gated (too few crops). Results stay in results/ablation/, out of the trade-off.
+Acceptance Gate per design (rig test set, Type A/B/C, means over seeds): dX misclassification <= dX_base, inference
+time <= 1.2 x dX_base. CICS results (crack / no_crack) are reported, never gated: they say nothing about the Type.
+Results stay in results/ablation/, out of the trade-off.
 """
 import argparse
 import csv
@@ -78,7 +79,7 @@ def evaluate_all(cics, rig, families=designs.DESIGNS):
 
 
 def c_recall(path):
-    """Type C recall (%) from a confusion_<design>.csv, '' if there is no C row."""
+    """Type C recall (%) from a confusion_<design>.csv, '' if there is no C row (CICS: crack / no_crack)."""
     rows = {r[0]: r[1:] for r in csv.reader(open(path))}
     header = rows.pop("true \\ pred")
     if "C" not in rows:
@@ -107,9 +108,9 @@ def measure(root=OUT):
     return out
 
 
-def gate(cics, design):
-    """Acceptance Gate of a design against its own Base Model, on the CICS means: (passed, reason)."""
-    mod, base = ({k: statistics.mean(v) for k, v in cics[d].items() if v} for d in (design, design + "_base"))
+def gate(rig, design):
+    """Acceptance Gate of a design against its own Base Model, on the rig means: (passed, reason)."""
+    mod, base = ({k: statistics.mean(v) for k, v in rig[d].items() if v} for d in (design, design + "_base"))
     mis_ok = mod["misclassification_pct"] <= base["misclassification_pct"]
     slow = mod["inference_mean_s"] / base["inference_mean_s"]
     reason = (f"misclassification {mod['misclassification_pct']:.2f}% vs base "
@@ -138,9 +139,11 @@ def summary(root=OUT):
         print("  ".join(f"{k}={v}" for k, v in r.items()))
     verdicts = {}
     for d in designs.DESIGNS:
-        if d in m.get("cics", {}) and d + "_base" in m["cics"]:
-            verdicts[d], reason = gate(m["cics"], d)
+        if d in m.get("rig", {}) and d + "_base" in m["rig"]:
+            verdicts[d], reason = gate(m["rig"], d)
             print(f"{d} Acceptance Gate: {'PASS' if verdicts[d] else 'FAIL'}: {reason}")
+    if not verdicts:
+        print("Acceptance Gate: not decided yet, it needs the rig stage (Type A/B/C)")
     return verdicts, lines
 
 
@@ -148,7 +151,7 @@ def selftest():
     import tempfile
     root = tempfile.mkdtemp()
     for seed in SEEDS:
-        res = results_dir("cics", seed, root)
+        res = results_dir("rig", seed, root)
         os.makedirs(res)
         with open(os.path.join(res, "evaluation.csv"), "w", newline="") as f:
             f.write("design,misclassification_pct,inference_mean_s\n"
@@ -158,13 +161,13 @@ def selftest():
             with open(os.path.join(res, f"confusion_{d}.csv"), "w") as f:
                 f.write(f"true \\ pred,A,B,C\nA,399,2,0\nB,2,387,0\nC,{c}\n")
     m = measure(root)
-    base = m["cics"]["d1_base"]
+    base = m["rig"]["d1_base"]
     assert base["misclassification_pct"] == [2.0] * 3
-    assert abs(m["cics"]["d1"]["c_recall_pct"][0] - 100 * 76 / 81) < 1e-9
+    assert abs(m["rig"]["d1"]["c_recall_pct"][0] - 100 * 76 / 81) < 1e-9
     verdicts, lines = summary(root)
     assert verdicts == {"d1": True} and len(lines) == 2           # 1.6% <= 2.0%, x1.16 <= x1.2
-    assert not gate({"d1_base": base, "d1": dict(m["cics"]["d1"], inference_mean_s=[0.031])}, "d1")[0]   # x1.24
-    assert not gate({"d1_base": base, "d1": dict(m["cics"]["d1"], misclassification_pct=[2.1])}, "d1")[0]
+    assert not gate({"d1_base": base, "d1": dict(m["rig"]["d1"], inference_mean_s=[0.031])}, "d1")[0]   # x1.24
+    assert not gate({"d1_base": base, "d1": dict(m["rig"]["d1"], misclassification_pct=[2.1])}, "d1")[0]
     import copy                                                    # zero-init: every design starts as its base
     import torch
     for d in designs.MODIFY:
@@ -175,13 +178,16 @@ def selftest():
             x = torch.randn(2, 3, designs.IMGSZ[d], designs.IMGSZ[d])
             assert torch.allclose(base(x), mod(x), atol=1e-4), f"{d} at init must equal {d[:2]}_base"
         print(f"{d}: equals its Base Model at init, {sum(p.numel() for p in mod.parameters()) / 1e6:.3f}M params")
+    for d in ROWS:                                                 # stage 2 swaps only the output layer (designs.train)
+        two, three = (designs.build(d, n, pretrained=False).state_dict() for n in (2, 3))
+        assert [k for k in two if two[k].shape != three[k].shape] == list(three)[-2:], f"{d}: output layer not last"
     print("selftest: ALL PASS")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("step", nargs="?", choices=("train", "evaluate", "summary"))
-    ap.add_argument("--cics", default="dataset", help="CICS split: train/val/test/{A,B,C}/")
+    ap.add_argument("--cics", default="dataset_crack", help="CICS split: train/val/test/{crack,no_crack}/")
     ap.add_argument("--rig", default="rig_split", help="rig-crop split: train/val/test/{A,B,C}/")
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--stage", choices=("both", "cics", "rig"), default="both", help="train: which training stage")

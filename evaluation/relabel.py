@@ -1,21 +1,19 @@
 """
-relabel.py - give images Type A/B/C by the revised crack criteria (crack_length.crack_type):
-A no crack; B longest crack <= 1/3 of the block dimension it runs along; C longer.
+relabel.py - prepare the labels of both training stages.
 
-    python evaluation/relabel.py dataset_clean dataset_rule     # CICS split -> same split, Types by the rule
-    python evaluation/relabel.py --suggest captures raw_rig      # rig *_crop.png -> raw_rig/{A,B,C}/ to check by eye
+    python evaluation/relabel.py dataset_clean dataset_crack     # stage 1: CICS split -> crack / no_crack
+    python evaluation/relabel.py --suggest captures raw_rig      # stage 2: rig *_crop.png -> raw_rig/{A,B,C}/ to check
     python evaluation/relabel.py --selftest
 
-CICS (stage 1, pre-training): the tile stands in for the block (330 px both ways), so the labels are a proxy.
-  - CICS "no crack" stays A (the publisher checked it by eye; U-Net hits there are mostly pores).
-  - CICS "simple" and "multibranched" become B or C by the measured longest crack. If the U-Net finds no crack
-    (faint hairlines), the photo is left out: the rule cannot be applied without a measurement.
-  - One measurement per photo (pHash group from manifest.csv), so every copy of a photo gets the same Type.
-  - The split is kept as make_split made it, so no photo moves between train, val and test.
-Rig (stage 2, fine-tune and test): suggestions only. Check every image by eye, move wrong ones to the right
-folder, then split with make_split.py. The block is the whole crop (YOLO box); the crack is measured inside the
-same interior block_detect uses (10% in from each side), so bevels and edges do not count as cracks.
-Writes labels.csv (one row per measured photo) in the output folder. Source folders are only read.
+CICS (stage 1, pre-training): the publisher's "no crack" folder (A) -> no_crack, "simple" (B) and "multibranched" (C)
+-> crack. No Types: a CICS tile is a close-up with no block side, and the DeepCrack U-Net measures its cracks far too
+short (of 30 test tiles it called Type B, about 22 have a crack longer than 1/3; docs/adr/0003).
+The split is kept as make_split made it, so no photo moves between train, val and test.
+Rig (stage 2, Type A/B/C): suggestions only, and the U-Net tends to measure too short, so a real C can land in B.
+Measure every crack by hand, move wrong images to the right folder, then split with make_split.py. The block is the
+whole crop (YOLO box); the crack is measured inside the same interior block_detect uses (10% in from each side), so
+bevels and edges do not count as cracks.
+Writes labels.csv (stage 2) in the output folder. Source folders are only read.
 """
 import argparse
 import csv
@@ -53,34 +51,21 @@ def measurer(ckpt=CKPT, thresh=0.5):
     return measure
 
 
-def relabel(src, dst, measure):
+def crack_classes(src, dst):
+    """src/{train,val,test}/{A,B,C}/ (CICS folders) -> dst/{train,val,test}/{no_crack,crack}/. Returns the counts."""
     if os.path.exists(dst):
         raise SystemExit(f"{dst} already exists: delete it first")
-    rows = list(csv.DictReader(open(os.path.join(src, "manifest.csv"))))
-    groups = {}
-    for r in rows:
-        groups.setdefault(r["group"], []).append(r)
-    log, moved = [], Counter()
-    for gid, members in groups.items():
-        first = members[0]
-        t, ratio, px = measure(os.path.join(src, first["split"], first["grade"], first["file"]))
-        new, note = t, ""
-        if first["grade"] == "A":
-            new, note = "A", ("" if t == "A" else f"CICS no-crack, U-Net measured {t}: check")
-        elif t == "A":
-            new, note = None, "CICS cracked, U-Net found no crack: left out"
-        log.append((first["split"], first["grade"], first["file"], gid, new or "-", round(ratio, 3), round(px, 1), note))
-        for r in members:
-            moved[(r["split"], r["grade"], new or "-")] += 1
-            if new:
-                os.makedirs(os.path.join(dst, r["split"], new), exist_ok=True)
-                shutil.copy2(os.path.join(src, r["split"], r["grade"], r["file"]),   # CICS reuses names across folders:
-                             os.path.join(dst, r["split"], new, f'{r["grade"]}_{r["file"]}'))   # prefix keeps both
-    write_log(dst, log, ["split", "cics_class", "file", "group", "type", "ratio", "longest_px", "note"])
-    print("images: (split, CICS folder, new Type) -> count   '-' = left out")
-    for k in sorted(moved):
-        print(f"  {k}: {moved[k]}")
-    return moved
+    n = Counter()
+    for split in ("train", "val", "test"):
+        for g, new in dict(A="no_crack", B="crack", C="crack").items():
+            os.makedirs(os.path.join(dst, split, new), exist_ok=True)
+            for f in os.listdir(os.path.join(src, split, g)):
+                shutil.copy2(os.path.join(src, split, g, f),       # CICS reuses names across folders:
+                             os.path.join(dst, split, new, f"{g}_{f}"))   # the prefix keeps both
+                n[split, new] += 1
+    for k in sorted(n):
+        print(f"  {k}: {n[k]}")
+    return n
 
 
 def suggest(src, dst, measure, edge_frac=0.10):
@@ -95,7 +80,7 @@ def suggest(src, dst, measure, edge_frac=0.10):
         shutil.copy2(p, os.path.join(dst, t, name))
         log.append((name, t, round(ratio, 3), round(px, 1)))
     write_log(dst, log, ["file", "suggested_type", "ratio", "longest_px"])
-    print(f"{len(files)} crops -> {dst}: {dict(Counter(r[1] for r in log))}. Check every one by eye before training.")
+    print(f"{len(files)} crops -> {dst}: {dict(Counter(r[1] for r in log))}. Measure every crack by hand before training.")
 
 
 def write_log(dst, rows, header):
@@ -108,25 +93,16 @@ def write_log(dst, rows, header):
 
 def selftest():
     import tempfile
-    fake = {"a.png": ("C", 0.9, 300.0), "b1.png": ("C", 0.5, 165.0), "b2.png": ("B", 0.2, 66.0), "c.png": ("A", 0, 0)}
-    measure = lambda path, edge_frac=0.0: fake[os.path.basename(path)]
     with tempfile.TemporaryDirectory() as d:
-        src = os.path.join(d, "clean")
-        layout = [("train", "A", "a.png", "1"), ("train", "B", "b1.png", "2"), ("train", "B", "b1rot.png", "2"),
-                  ("test", "B", "b2.png", "3"), ("val", "C", "c.png", "4"), ("train", "C", "b1.png", "5")]
-        for split, g, f, _ in layout:
-            os.makedirs(os.path.join(src, split, g), exist_ok=True)
-            open(os.path.join(src, split, g, f), "w").close()
-        with open(os.path.join(src, "manifest.csv"), "w", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["split", "grade", "file", "group"])
-            w.writerows(layout)
-        relabel(src, os.path.join(d, "rule"), measure)
-        got = sorted(os.path.relpath(os.path.join(dp, f), os.path.join(d, "rule")).replace(os.sep, "/")
-                     for dp, _, fs in os.walk(os.path.join(d, "rule")) for f in fs if f != "labels.csv")
-        assert got == ["test/B/B_b2.png", "train/A/A_a.png", "train/C/B_b1.png", "train/C/B_b1rot.png", "train/C/C_b1.png"], got
-        # A stays A; B photo with a long crack -> C, its rotated copy follows; C with no crack left out;
-        # B/b1.png and C/b1.png both land in C/ without overwriting each other
+        src, dst = os.path.join(d, "clean"), os.path.join(d, "crack")
+        for split in ("train", "val", "test"):
+            for g in "ABC":
+                os.makedirs(os.path.join(src, split, g))
+                open(os.path.join(src, split, g, "1.png"), "w").close()     # same name in every folder
+        crack_classes(src, dst)
+        for split in ("train", "val", "test"):
+            assert os.listdir(os.path.join(dst, split, "no_crack")) == ["A_1.png"]
+            assert sorted(os.listdir(os.path.join(dst, split, "crack"))) == ["B_1.png", "C_1.png"]
     print("selftest: ALL PASS")
 
 
@@ -144,4 +120,4 @@ if __name__ == "__main__":
     elif a.suggest:
         suggest(a.src, a.dst, measurer())
     else:
-        relabel(a.src, a.dst, measurer())
+        crack_classes(a.src, a.dst)

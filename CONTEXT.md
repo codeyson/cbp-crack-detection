@@ -52,6 +52,14 @@ _Avoid_: FPN (alone), multi-scale head (that is D1's)
 The comparison of each Design Alternative against its Base Model under identical training, showing what the added layers contribute.
 _Avoid_: before/after test
 
+**Pre-training**:
+Stage 1: a design learns crack versus no crack on public CICS photos. It gives no Type.
+_Avoid_: CICS classifier, stage 1 results (as Type results)
+
+**Fine-tuning**:
+Stage 2: the pre-trained design learns Type A/B/C on the researchers' own rig photos. Only these results decide the Acceptance Gate and the Selected Design.
+_Avoid_: retraining
+
 **Acceptance Gate**:
 The rule each Design Alternative must pass against its own Base Model to be kept: misclassification no worse, inference time no more than 20% slower.
 _Avoid_: threshold, pass criteria
